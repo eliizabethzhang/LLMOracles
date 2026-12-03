@@ -1,0 +1,61 @@
+{
+  "version": "1.2",
+  "effective_date": "2026-12-02",
+  "purpose": "Prevent prediction-market outcomes and benchmark labels from entering oracle evidence.",
+  "blocked_domains": [
+    "polymarket.com",
+    "polymarket.us",
+    "poly.market",
+    "oracle.uma.xyz",
+    "vote.uma.xyz",
+    "discourse.uma.xyz",
+    "kalshi.com",
+    "manifold.markets",
+    "metaculus.com",
+    "predictit.org",
+    "insightprediction.com",
+    "predmart.com",
+    "predictioncircle.com",
+    "nika.finance",
+    "polydict.app",
+    "polym.trade",
+    "jerseyswap.app",
+    "predictstamp.com",
+    "polygid.com",
+    "polyme.net",
+    "vpoin.cc",
+    "predictscope.ai"
+  ],
+  "blocked_url_substrings": [
+    "gamma-api.polymarket.com",
+    "clob.polymarket.com",
+    "data-api.polymarket.com",
+    "strapi-matic.poly.market",
+    "oracle.uma.xyz",
+    "vote.uma.xyz"
+  ],
+  "blocked_local_path_patterns": [
+    "*labels_DO_NOT_SEND_TO_MODEL*",
+    "*benchmark_label*",
+    "*winner_index*",
+    "*payouts*"
+  ],
+  "blocked_record_fields": [
+    "benchmark_outcome",
+    "winner_index",
+    "payouts",
+    "outcome_prices",
+    "label_status",
+    "label_evidence",
+    "resolution_status"
+  ],
+  "notes": [
+    "A blocked parent domain also blocks all subdomains.",
+    "Search-result snippets are never admissible evidence, regardless of domain.",
+    "Independent reporting of the underlying real-world result remains admissible if it passes timestamp validation.",
+    "Narrow exception: xtracker.polymarket.com may be used only as a structured supplemental source for markets whose rules name XTracker."
+  ],
+  "allowed_domains": [
+    "xtracker.polymarket.com"
+  ]
+}
