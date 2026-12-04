@@ -4,9 +4,12 @@ version = "0.1.0"
 description = "DSPy replication and extension of an LLM prediction-market oracle study"
 requires-python = ">=3.11"
 dependencies = [
+  "beautifulsoup4>=4.12,<5",
   "dspy>=3.1,<4",
   "openai>=2.33,<3",
   "pydantic>=2.12,<3",
+  "python-dateutil>=2.9,<3",
+  "requests>=2.32,<3",
 ]
 
 [project.optional-dependencies]

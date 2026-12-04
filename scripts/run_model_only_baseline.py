@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 
 from openai import OpenAI
-from polymarket_oracle.config import PROJECT_ROOT, load_openai_config
+from polymarket_oracle.config import PROJECT_ROOT, load_lmstudio_config
 
 
 BASELINE = PROJECT_ROOT / "outputs/model_only_50"
@@ -156,22 +156,28 @@ def validate_result(result: dict, outcomes: list[str]) -> None:
 
 
 def resolve_market(client: OpenAI, market: dict, model: str) -> tuple[dict, dict]:
-    response = client.responses.create(
+    schema = output_schema(market["outcomes"])
+    response = client.chat.completions.create(
         model=model,
-        reasoning={"effort": "low"},
-        instructions=SYSTEM_PROMPT,
-        input=[{"role": "user", "content": build_prompt(market)}],
-        text={"format": output_schema(market["outcomes"])},
-        max_output_tokens=1200,
-        store=False,
+        messages=[
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": build_prompt(market)},
+        ],
+        response_format={
+            "type": "json_schema",
+            "json_schema": {k: schema[k] for k in ("name", "strict", "schema")},
+        },
+        temperature=0,
+        max_tokens=1200,
     )
-    if response.status != "completed":
-        raise RuntimeError(f"Incomplete response with status {response.status}")
-    result = json.loads(response.output_text)
+    content = response.choices[0].message.content
+    if not content:
+        raise RuntimeError("LM Studio returned an empty response")
+    result = json.loads(content)
     validate_result(result, market["outcomes"])
     usage = {
-        "input_tokens": getattr(response.usage, "input_tokens", None),
-        "output_tokens": getattr(response.usage, "output_tokens", None),
+        "input_tokens": getattr(response.usage, "prompt_tokens", None),
+        "output_tokens": getattr(response.usage, "completion_tokens", None),
         "total_tokens": getattr(response.usage, "total_tokens", None),
     }
     return result, usage
@@ -179,9 +185,9 @@ def resolve_market(client: OpenAI, market: dict, model: str) -> tuple[dict, dict
 
 def run(model: str | None, limit: int | None, max_attempts: int) -> None:
     prepare()
-    api_key, configured_model = load_openai_config()
-    model = model or configured_model
-    client = OpenAI(api_key=api_key)
+    config = load_lmstudio_config()
+    model = model or config.model
+    client = OpenAI(api_key=config.api_key, base_url=config.base_url)
     markets = read_jsonl(INPUT_FILE)
     if limit is not None:
         markets = markets[:limit]

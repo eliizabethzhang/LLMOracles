@@ -7,9 +7,7 @@ import argparse
 import json
 from pathlib import Path
 
-import dspy
-
-from polymarket_oracle.config import PROJECT_ROOT, load_openai_config
+from polymarket_oracle.config import PROJECT_ROOT, configure_dspy_lmstudio
 from polymarket_oracle.rule_parser import RuleParser
 
 
@@ -32,8 +30,8 @@ def main() -> None:
     input_path = args.input or PROJECT_ROOT / f"data/model_inputs/{args.split}.jsonl"
     output_path = args.output or PROJECT_ROOT / f"outputs/rule_specs_{args.split}.jsonl"
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    api_key, model = load_openai_config(args.secrets)
-    dspy.configure(lm=dspy.LM(f"openai/{model}", api_key=api_key, reasoning_effort="low"))
+    _, config = configure_dspy_lmstudio(args.secrets)
+    model = config.model
     module = RuleParser()
     completed = read_completed(output_path)
 

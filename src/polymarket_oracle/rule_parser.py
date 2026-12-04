@@ -32,11 +32,11 @@ class ResolutionSpecification(BaseModel):
     )
     start_time: str | None = Field(
         default=None,
-        description="ISO 8601 start of the qualifying interval when fully specified; otherwise null.",
+        description="Rule-stated start expression, normalized to ISO 8601 when fully specified; otherwise null.",
     )
     deadline: str | None = Field(
         default=None,
-        description="ISO 8601 deadline when fully specified; otherwise null.",
+        description="Rule-stated deadline expression, normalized to ISO 8601 when fully specified; otherwise null.",
     )
     timezone: str | None = Field(
         default=None,
