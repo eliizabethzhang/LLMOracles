@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import traceback
 from pathlib import Path
 
 from polymarket_oracle.config import (
@@ -42,11 +43,21 @@ def main() -> None:
     parser.add_argument("--secrets", type=Path, default=DEFAULT_SECRETS)
     parser.add_argument("--limit", type=int, default=30)
     parser.add_argument("--top-k", type=int, default=5)
+    parser.add_argument(
+        "--errors",
+        type=Path,
+        default=None,
+        help="JSONL file for per-market failures; defaults beside --output.",
+    )
     args = parser.parse_args()
+
+    if args.errors is None:
+        args.errors = args.output.with_name("errors.jsonl")
 
     # IMPORTANT: create directories before opening SQLite/output files
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.audit_db.parent.mkdir(parents=True, exist_ok=True)
+    args.errors.parent.mkdir(parents=True, exist_ok=True)
 
     search_config = load_search_config(args.secrets)
 
@@ -111,7 +122,28 @@ def main() -> None:
                 "evidence_cutoff": cutoffs[market_id],
             }
 
-            result = oracle.run(inference_market)
+            try:
+                result = oracle.run(inference_market)
+            except Exception as exc:
+                error_record = {
+                    "market_id": market_id,
+                    "error_type": type(exc).__name__,
+                    "error": str(exc),
+                    "traceback": traceback.format_exc(),
+                }
+                with args.errors.open("a", encoding="utf-8") as error_sink:
+                    error_sink.write(
+                        json.dumps(error_record, ensure_ascii=False, sort_keys=True)
+                        + "\n"
+                    )
+                processed += 1
+                print(
+                    f"[{processed}/{args.limit}] failed {market_id}: "
+                    f"{type(exc).__name__}: {exc}"
+                )
+                if processed >= args.limit:
+                    break
+                continue
 
             result["model"] = lm_config.model
             result["lm_base_url"] = lm_config.base_url

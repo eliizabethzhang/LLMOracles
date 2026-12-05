@@ -75,6 +75,15 @@ class ResolutionSpecification(BaseModel):
             raise ValueError("outcomes must be distinct")
         return value
 
+    @field_validator("designated_source", mode="before")
+    @classmethod
+    def normalize_designated_source(cls, value):
+        """Accept a source hierarchy emitted as a list and store it as text."""
+        if isinstance(value, list):
+            cleaned = [str(item).strip() for item in value if str(item).strip()]
+            return "; ".join(cleaned) or None
+        return value
+
 
 class ParseMarketRules(dspy.Signature):
     """Parse market rules without resolving the market or using outcome labels.
@@ -109,7 +118,7 @@ class RuleParser(dspy.Module):
 
     def __init__(self) -> None:
         super().__init__()
-        self.parse = dspy.ChainOfThought(ParseMarketRules)
+        self.parse = dspy.Predict(ParseMarketRules)
 
     def forward(self, question: str, rules: str, outcomes: list[str]):
         supplied_outcomes = list(outcomes)

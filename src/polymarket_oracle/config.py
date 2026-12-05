@@ -20,7 +20,7 @@ class LMStudioConfig:
     model: str = "local-model"
     api_key: str = "lm-studio"
     temperature: float = 0.0
-    max_tokens: int = 4096
+    max_tokens: int = 2048
 
 
 @dataclass(frozen=True)
@@ -44,7 +44,7 @@ def load_lmstudio_config(path: Path = DEFAULT_SECRETS) -> LMStudioConfig:
         model=os.environ.get("LM_STUDIO_MODEL", section.get("model", "local-model")),
         api_key=os.environ.get("LM_STUDIO_API_KEY", section.get("api_key", "lm-studio")),
         temperature=float(os.environ.get("LM_STUDIO_TEMPERATURE", section.get("temperature", 0.0))),
-        max_tokens=int(os.environ.get("LM_STUDIO_MAX_TOKENS", section.get("max_tokens", 4096))),
+        max_tokens=int(os.environ.get("LM_STUDIO_MAX_TOKENS", section.get("max_tokens", 2048))),
     )
 
 
@@ -64,7 +64,7 @@ def configure_dspy_lmstudio(path: Path = DEFAULT_SECRETS) -> tuple[dspy.LM, LMSt
         f"openai/{config.model}", api_base=config.base_url,
         api_key=config.api_key, model_type="chat",
         temperature=config.temperature, max_tokens=config.max_tokens,
-        cache=False,
+        cache=os.getenv("ORACLE_LM_CACHE", "1") == "1",
     )
     dspy.configure(lm=lm, adapter=dspy.JSONAdapter(), track_usage=True)
     return lm, config
