@@ -457,60 +457,6 @@ class Resolver(dspy.Module):
                 )
 
         return dspy.Prediction(decision=decision)
-    # def forward(
-    #     self,
-    #     question: str,
-    #     specification: ResolutionSpecification,
-    #     evidence_items: list[dict[str, Any]],
-    # ):
-    #     prediction = self.resolve(
-    #         question=question,
-    #         specification=specification,
-    #         evidence_json=json.dumps(
-    #             evidence_items,
-    #             ensure_ascii=False,
-    #         ),
-    #     )
-
-    #     decision = prediction.decision
-
-    #     if not isinstance(decision, ResolutionDecision):
-    #         decision = ResolutionDecision.model_validate(decision)
-
-    #     allowed_outcomes = set(specification.outcomes) | {"ABSTAIN"}
-
-    #     if decision.outcome not in allowed_outcomes:
-    #         raise ValueError(
-    #             f"Resolver returned invalid outcome {decision.outcome!r}. "
-    #             f"Allowed: {sorted(allowed_outcomes)}"
-    #         )
-
-    #     # Enforce a consistent abstention representation.
-    #     if decision.outcome == "ABSTAIN":
-    #         decision.evidence_sufficient = False
-
-    #         if decision.abstain_reason is None:
-    #             decision.abstain_reason = (
-    #                 "Evidence is insufficient or contradictory."
-    #             )
-
-    #         passage_to_source = {
-    #         item["passage_id"]: item["source_id"] for item in evidence_items
-    #     }
-
-    #     def to_source_ids(ids: list[str]) -> list[str]:
-    #         out: list[str] = []
-    #         for value in ids:
-    #             value = passage_to_source.get(value, value)  # psg_ -> src_
-    #             if value not in out:
-    #                 out.append(value)
-    #         return out
-
-    #     decision.supporting_source_ids = to_source_ids(decision.supporting_source_ids)
-    #     decision.contradicting_source_ids = to_source_ids(decision.contradicting_source_ids)
-
-    #     return dspy.Prediction(decision=decision)
-
 
 # =====================================================================
 # CITATION VERIFIER
