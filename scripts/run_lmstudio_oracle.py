@@ -70,6 +70,7 @@ def main() -> None:
         audit_db=str(args.audit_db),
         search_provider=search_config.provider,
         searxng_url=search_config.searxng_url or None,
+        allow_live_fallback=True,
     )
 
     oracle = EvidenceGroundedOracle(

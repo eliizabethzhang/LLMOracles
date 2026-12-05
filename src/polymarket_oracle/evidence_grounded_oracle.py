@@ -57,6 +57,25 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from polymarket_oracle.rule_parser import RuleParser, ResolutionSpecification
 
+from dateutil import parser as dtparser
+
+def _to_date(value):
+    if not value:
+        return None
+    try:
+        return dtparser.parse(value, fuzzy=True).date()
+    except (ValueError, OverflowError):
+        return None
+
+def _event_date_matches(event_date, specification, tolerance_days: int = 1):
+    """True/False if comparable, None if the passage states no usable date."""
+    target = _to_date(specification.start_time or specification.deadline)
+    if target is None:
+        return True  # nothing to compare against
+    day = _to_date(event_date)
+    if day is None:
+        return None
+    return abs((day - target).days) <= tolerance_days
 
 # =====================================================================
 # RETRIEVAL TYPES
@@ -188,7 +207,18 @@ EvidenceQuality = Literal["high", "medium", "low"]
 
 
 class ExtractedEvidence(BaseModel):
-    """Evidence extracted from exactly one stored passage."""
+    """
+    Evidence extracted from exactly one stored passage.
+    
+    The passage must describe the SAME event instance as the specification:
+    same participants, same date, same competition and level (e.g. men's vs
+    women's) and same season. Set event_date to the date of the event the
+    passage describes, copied from the passage text or title, or null if none
+    is stated. Never infer a date. If it differs from the specification's
+    start_time/deadline date, or the passage concerns a different season or
+    level, set temporal_relevance="violated". If no date is stated, set
+    temporal_relevance="unclear".
+    """
 
     model_config = ConfigDict(extra="forbid")
 
@@ -199,6 +229,7 @@ class ExtractedEvidence(BaseModel):
     temporal_relevance: TemporalRelevance
     evidence_quality: EvidenceQuality
     passage_ids: list[str] = Field(default_factory=list)
+    event_date: str | None = None
 
     @field_validator("factual_claim")
     @classmethod
@@ -280,6 +311,13 @@ class EvidenceExtractor(dspy.Module):
                 f"Evidence extractor invented outcomes: {invalid_outcomes}"
             )
 
+        if evidence.relevant and specification.task_type == "event_result":
+            match = _event_date_matches(evidence.event_date, specification)
+            if match is False:
+                evidence.temporal_relevance = "violated"
+            elif match is None and evidence.temporal_relevance == "satisfied":
+                evidence.temporal_relevance = "unclear"
+
         return dspy.Prediction(
             source_id=passage.source_id,
             passage_id=passage.passage_id,
@@ -357,6 +395,20 @@ class ResolveMarket(dspy.Signature):
 
     decision: ResolutionDecision = dspy.OutputField()
 
+def _normalize_source_ids(
+    ids: list[str],
+    evidence_items: list[dict[str, Any]],
+) -> list[str]:
+    """Map any psg_ passage IDs the model returned back to their src_ IDs."""
+    passage_to_source = {
+        item["passage_id"]: item["source_id"] for item in evidence_items
+    }
+    out: list[str] = []
+    for value in ids:
+        value = passage_to_source.get(value, value)
+        if value not in out:
+            out.append(value)
+    return out
 
 class Resolver(dspy.Module):
     def __init__(self) -> None:
@@ -372,10 +424,7 @@ class Resolver(dspy.Module):
         prediction = self.resolve(
             question=question,
             specification=specification,
-            evidence_json=json.dumps(
-                evidence_items,
-                ensure_ascii=False,
-            ),
+            evidence_json=json.dumps(evidence_items, ensure_ascii=False),
         )
 
         decision = prediction.decision
@@ -391,6 +440,13 @@ class Resolver(dspy.Module):
                 f"Allowed: {sorted(allowed_outcomes)}"
             )
 
+        decision.supporting_source_ids = _normalize_source_ids(
+            decision.supporting_source_ids, evidence_items
+        )
+        decision.contradicting_source_ids = _normalize_source_ids(
+            decision.contradicting_source_ids, evidence_items
+        )
+
         # Enforce a consistent abstention representation.
         if decision.outcome == "ABSTAIN":
             decision.evidence_sufficient = False
@@ -401,6 +457,59 @@ class Resolver(dspy.Module):
                 )
 
         return dspy.Prediction(decision=decision)
+    # def forward(
+    #     self,
+    #     question: str,
+    #     specification: ResolutionSpecification,
+    #     evidence_items: list[dict[str, Any]],
+    # ):
+    #     prediction = self.resolve(
+    #         question=question,
+    #         specification=specification,
+    #         evidence_json=json.dumps(
+    #             evidence_items,
+    #             ensure_ascii=False,
+    #         ),
+    #     )
+
+    #     decision = prediction.decision
+
+    #     if not isinstance(decision, ResolutionDecision):
+    #         decision = ResolutionDecision.model_validate(decision)
+
+    #     allowed_outcomes = set(specification.outcomes) | {"ABSTAIN"}
+
+    #     if decision.outcome not in allowed_outcomes:
+    #         raise ValueError(
+    #             f"Resolver returned invalid outcome {decision.outcome!r}. "
+    #             f"Allowed: {sorted(allowed_outcomes)}"
+    #         )
+
+    #     # Enforce a consistent abstention representation.
+    #     if decision.outcome == "ABSTAIN":
+    #         decision.evidence_sufficient = False
+
+    #         if decision.abstain_reason is None:
+    #             decision.abstain_reason = (
+    #                 "Evidence is insufficient or contradictory."
+    #             )
+
+    #         passage_to_source = {
+    #         item["passage_id"]: item["source_id"] for item in evidence_items
+    #     }
+
+    #     def to_source_ids(ids: list[str]) -> list[str]:
+    #         out: list[str] = []
+    #         for value in ids:
+    #             value = passage_to_source.get(value, value)  # psg_ -> src_
+    #             if value not in out:
+    #                 out.append(value)
+    #         return out
+
+    #     decision.supporting_source_ids = to_source_ids(decision.supporting_source_ids)
+    #     decision.contradicting_source_ids = to_source_ids(decision.contradicting_source_ids)
+
+    #     return dspy.Prediction(decision=decision)
 
 
 # =====================================================================
@@ -575,6 +684,20 @@ FINAL_RESOLUTION_FIELDS = [
 ]
 
 
+def _is_usable_evidence(
+    item: dict[str, Any],
+    specification: ResolutionSpecification,
+) -> bool:
+    temporal = item["temporal_relevance"]
+
+    if temporal == "violated":
+        return False
+
+    if temporal == "unclear" and specification.task_type == "event_result":
+        return False
+
+    return True
+
 class EvidenceGroundedOracle:
     """Complete single-node evidence-grounded oracle."""
 
@@ -591,6 +714,41 @@ class EvidenceGroundedOracle:
         self.resolver = Resolver()
         self.citation_verifier = CitationVerifier()
         self.top_k_per_query = top_k_per_query
+
+    def _abstention_record(
+        self,
+        *,
+        market_id: str,
+        specification: ResolutionSpecification,
+        queries: list[str],
+        stored_passages: list[RetrievedPassage],
+        evidence_items: list[dict[str, Any]],
+        reason: str,
+    ) -> dict[str, Any]:
+        """Build the standard record for a pre-resolution abstention."""
+        return {
+            "market_id": market_id,
+            "specification": specification.model_dump(),
+            "queries": queries,
+            "stored_passages": [asdict(p) for p in stored_passages],
+            "evidence": evidence_items,
+            "rationale_claims": [],
+            "citation_audit": {
+                "verified": True,
+                "errors": [],
+                "cited_passage_ids": [],
+                "cited_source_ids": [],
+            },
+            "resolution": {
+                "outcome": "ABSTAIN",
+                "confidence": 0.0,
+                "evidence_sufficient": False,
+                "supporting_source_ids": [],
+                "contradicting_source_ids": [],
+                "temporal_conditions_satisfied": False,
+                "abstain_reason": reason,
+            },
+        }
 
     def run(self, market: dict[str, Any]) -> dict[str, Any]:
 
@@ -637,6 +795,10 @@ class EvidenceGroundedOracle:
 
         stored_passages: list[RetrievedPassage] = []
         seen_passage_ids: set[str] = set()
+
+        for n, passage in enumerate(stored_passages, start=1):
+            print(f"[extract] {n}/{len(stored_passages)} {passage.passage_id}", flush=True)
+            extracted = self.evidence_extractor(...)
 
         for query in queries:
 
@@ -710,7 +872,6 @@ class EvidenceGroundedOracle:
         # =============================================================
         # 4. EVIDENCE EXTRACTION
         # =============================================================
-
         evidence_items: list[dict[str, Any]] = []
 
         for passage in stored_passages:
@@ -731,41 +892,47 @@ class EvidenceGroundedOracle:
                 **evidence.model_dump(),
             })
 
-        # Retrieved text existed, but none of it actually established a
-        # rule-relevant fact.
+        # Retrieved text existed, but nothing in it was rule-relevant.
         if not evidence_items:
-
-            final_resolution = {
-                "outcome": "ABSTAIN",
-                "confidence": 0.0,
-                "evidence_sufficient": False,
-                "supporting_source_ids": [],
-                "contradicting_source_ids": [],
-                "temporal_conditions_satisfied": False,
-                "abstain_reason": (
+            return self._abstention_record(
+                market_id=market_id,
+                specification=specification,
+                queries=queries,
+                stored_passages=stored_passages,
+                evidence_items=[],
+                reason=(
                     "Retrieved passages did not establish the evidence "
                     "required by the resolution specification."
                 ),
-            }
+            )
 
-            return {
-                "market_id": market_id,
-                "specification": specification.model_dump(),
-                "queries": queries,
-                "stored_passages": [
-                    asdict(passage)
-                    for passage in stored_passages
-                ],
-                "evidence": [],
-                "rationale_claims": [],
-                "citation_audit": {
-                    "verified": True,
-                    "errors": [],
-                    "cited_passage_ids": [],
-                    "cited_source_ids": [],
-                },
-                "resolution": final_resolution,
-            }
+        # =============================================================
+        # 4b. TEMPORAL / EVENT-IDENTITY FILTER
+        # =============================================================
+        # Only evidence about the same dated event instance may reach the
+        # resolver. The full evidence_items list (including rejected items
+        # and their event_date / temporal_relevance) stays in the audit
+        # record.
+
+        usable_evidence = [
+            item for item in evidence_items
+            if _is_usable_evidence(item, specification)
+        ]
+
+        if not usable_evidence:
+            return self._abstention_record(
+                market_id=market_id,
+                specification=specification,
+                queries=queries,
+                stored_passages=stored_passages,
+                evidence_items=evidence_items,
+                reason=(
+                    "Relevant passages were found, but none could be tied "
+                    "to the specific event date in the market "
+                    "(date mismatch or unverifiable)."
+                ),
+            )
+
 
         # =============================================================
         # 5. RESOLUTION

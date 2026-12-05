@@ -21,7 +21,8 @@ LABEL_FILE = PROJECT_ROOT / "data/pilot_50/labels_DO_NOT_SEND_TO_MODEL.jsonl"
 OUTPUT_FILE = BASELINE / "predictions.jsonl"
 ERROR_FILE = BASELINE / "errors.jsonl"
 REPORT_FILE = BASELINE / "metrics.json"
-MODEL = "gpt-5.6-sol"
+# MODEL = "google/gemma-4-12b-qat"
+MODEL = "unsloth/deepseek-v4-flash-0731"
 
 
 
