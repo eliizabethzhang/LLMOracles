@@ -1,0 +1,26 @@
+use_default_settings: true
+server:
+  secret_key: "put-a-long-random-string-here"
+  bind_address: "127.0.0.1"
+  port: 8888
+  limiter: false
+search:
+  formats:
+    - html
+    - json
+outgoing:
+  request_timeout: 8.0
+  max_request_timeout: 15.0
+engines:
+  - name: bing
+    disabled: false
+  - name: brave
+    disabled: false
+  - name: google
+    disabled: false
+  - name: duckduckgo
+    disabled: false
+  - name: yahoo
+    disabled: false
+  - name: startpage
+    disabled: false
