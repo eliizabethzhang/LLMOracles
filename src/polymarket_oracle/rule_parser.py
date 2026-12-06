@@ -5,6 +5,50 @@ from __future__ import annotations
 from typing import Literal
 
 import dspy
+import logging
+from copy import deepcopy
+from pydantic import ValidationError
+
+
+def is_output_error(exc):
+    return isinstance(exc, (ValidationError, OutputValidationError)) or type(exc).__name__ == "AdapterParseError"
+
+
+class OutputValidationError(ValueError):
+    """Model output violates a required semantic invariant."""
+
+
+def validated_prediction(predictor, validate, **inputs):
+    """One repair attempt for malformed model output; do not retry transport errors."""
+    for attempt in range(2):
+        try:
+            if attempt == 0:
+                result = predictor(**inputs)
+            else:
+                # Different instructions and sampling config avoid replaying cached malformed output.
+                # Use DSPy Predict.copy when available; ChainOfThought exposes .predict.
+                target = getattr(predictor, "predict", predictor)
+                repair = deepcopy(target)
+                repair.signature = target.signature.with_instructions(
+                    target.signature.instructions + "\nRepair attempt: output valid JSON matching every field type. "
+                    "Use empty arrays for absent lists; preserve exact outcome labels and supplied citation IDs. "
+                    "Do not invent missing evidence or temporal facts. Previous validation error: " + error_hint
+                )
+                result = repair(**inputs, config={"temperature": 0.2, "rollout_id": 1})
+            return validate(result)
+        except Exception as exc:
+            if not is_output_error(exc) or attempt:
+                raise
+            error_hint = (str(exc).split("LM Response:")[0])[:600]
+            logging.getLogger(__name__).warning("Malformed model output; attempting one repair (%s)", type(exc).__name__)
+
+
+def normalize_string_list(value):
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value.strip()] if value.strip() else []
+    return value
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
@@ -75,12 +119,17 @@ class ResolutionSpecification(BaseModel):
             raise ValueError("outcomes must be distinct")
         return value
 
+    @field_validator("exceptions", "required_evidence", mode="before")
+    @classmethod
+    def normalize_lists(cls, value):
+        return normalize_string_list(value)
+
     @field_validator("designated_source", mode="before")
     @classmethod
     def normalize_designated_source(cls, value):
         """Accept a source hierarchy emitted as a list and store it as text."""
         if isinstance(value, list):
-            cleaned = [str(item).strip() for item in value if str(item).strip()]
+            cleaned = [str(item).strip() for item in value if isinstance(item, str) and item.strip()]
             return "; ".join(cleaned) or None
         return value
 
@@ -99,6 +148,14 @@ class ParseMarketRules(dspy.Signature):
       percentage, or numeric range against a boundary.
     - count_or_statement: count of discrete acts/posts or whether specified words,
       announcements, or statements occur.
+
+    For a yes/no event or announcement within a specified window, prefer temporal_event
+    (unless the rule is a numeric threshold or count). Extract both window endpoints
+    into start_time and deadline; preserve inclusive/exclusive rules in resolution_condition.
+    For partial dates preserve the written date expression; never guess a year. Use a
+    year supplied in reliable metadata only if consistent with the written rules.
+    Output [] rather than null for exceptions and required_evidence. designated_source
+    is a string or null. Outcomes must be the exact supplied array.
 
     required_evidence describes the evidence needed to decide the market; it must
     not claim that the evidence exists. Put unresolved rule ambiguity into
@@ -122,14 +179,9 @@ class RuleParser(dspy.Module):
 
     def forward(self, question: str, rules: str, outcomes: list[str]):
         supplied_outcomes = list(outcomes)
-        prediction = self.parse(question=question, rules=rules, outcomes=supplied_outcomes)
-        specification = prediction.specification
-        if not isinstance(specification, ResolutionSpecification):
-            specification = ResolutionSpecification.model_validate(specification)
-        if specification.outcomes != supplied_outcomes:
-            raise ValueError(
-                "Parser changed the supplied outcomes; refusing the specification. "
-                f"Expected {supplied_outcomes!r}, received {specification.outcomes!r}."
-            )
-        return dspy.Prediction(specification=specification)
-
+        def validate(prediction):
+            specification = ResolutionSpecification.model_validate(prediction.specification)
+            if specification.outcomes != supplied_outcomes:
+                raise OutputValidationError("Parser changed the supplied outcome strings or order.")
+            return dspy.Prediction(specification=specification)
+        return validated_prediction(self.parse, validate, question=question, rules=rules, outcomes=supplied_outcomes)

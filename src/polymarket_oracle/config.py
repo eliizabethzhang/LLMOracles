@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import dspy
@@ -20,7 +20,7 @@ class LMStudioConfig:
     model: str = "local-model"
     api_key: str = "lm-studio"
     temperature: float = 0.0
-    max_tokens: int = 2048
+    max_tokens: int = 4096
 
 
 @dataclass(frozen=True)
@@ -44,7 +44,7 @@ def load_lmstudio_config(path: Path = DEFAULT_SECRETS) -> LMStudioConfig:
         model=os.environ.get("LM_STUDIO_MODEL", section.get("model", "local-model")),
         api_key=os.environ.get("LM_STUDIO_API_KEY", section.get("api_key", "lm-studio")),
         temperature=float(os.environ.get("LM_STUDIO_TEMPERATURE", section.get("temperature", 0.0))),
-        max_tokens=int(os.environ.get("LM_STUDIO_MAX_TOKENS", section.get("max_tokens", 2048))),
+        max_tokens=int(os.environ.get("LM_STUDIO_MAX_TOKENS", section.get("max_tokens", 4096))),
     )
 
 
@@ -57,15 +57,60 @@ def load_search_config(path: Path = DEFAULT_SECRETS) -> SearchConfig:
     )
 
 
-def configure_dspy_lmstudio(path: Path = DEFAULT_SECRETS) -> tuple[dspy.LM, LMStudioConfig]:
-    """Configure DSPy for LM Studio's OpenAI-compatible chat endpoint."""
-    config = load_lmstudio_config(path)
-    lm = dspy.LM(
-        f"openai/{config.model}", api_base=config.base_url,
-        api_key=config.api_key, model_type="chat",
-        temperature=config.temperature, max_tokens=config.max_tokens,
-        cache=os.getenv("ORACLE_LM_CACHE", "1") == "1",
-    )
-    dspy.configure(lm=lm, adapter=dspy.JSONAdapter(), track_usage=True)
-    return lm, config
+# Registered once at startup, before any extraction worker is created.
+_stage_models: tuple[dspy.LM | None, dspy.LM | None] = (None, None)
 
+
+def get_stage_models() -> tuple[dspy.LM | None, dspy.LM | None]:
+    """Return the optional fast LM and default reasoning LM, in that order."""
+    return _stage_models
+
+
+def env_flag(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    if value.strip().lower() in {"1", "true", "yes", "on"}:
+        return True
+    if value.strip().lower() in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"{name} must be a boolean (0 or 1)")
+
+
+def _make_lm(cfg: LMStudioConfig) -> dspy.LM:
+    model = f"openai/{cfg.model}"
+    return dspy.LM(
+        model, api_base=cfg.base_url, api_key=cfg.api_key,
+        model_type="chat", temperature=cfg.temperature,
+        max_tokens=cfg.max_tokens, cache=env_flag("ORACLE_LM_CACHE", False),
+    )
+
+
+def configure_dspy_lmstudio(path: Path = DEFAULT_SECRETS) -> tuple[dspy.LM, LMStudioConfig]:
+    """Configure global resolver LM and register optional fast stage LM.
+
+    Preserves the original return contract for scripts and optimize_resolver.
+    Without LM_STUDIO_FAST_MODEL the oracle remains single-model.
+    """
+    global _stage_models
+    base = load_lmstudio_config(path)
+    reasoning_cfg = replace(
+        base,
+        model=os.getenv("LM_STUDIO_REASONING_MODEL") or base.model,
+        max_tokens=int(os.getenv("LM_STUDIO_REASONING_MAX_TOKENS", str(base.max_tokens))),
+    )
+    reasoning_lm = _make_lm(reasoning_cfg)
+    fast_id = os.getenv("LM_STUDIO_FAST_MODEL", "").strip()
+    fast_lm = None
+    if fast_id:
+        fast_cfg = replace(
+            base, model=fast_id,
+            base_url=os.getenv("LM_STUDIO_FAST_BASE_URL", base.base_url).rstrip("/"),
+            max_tokens=int(os.getenv("LM_STUDIO_FAST_MAX_TOKENS", "1536")),
+            temperature=float(os.getenv("LM_STUDIO_FAST_TEMPERATURE", "0.0")),
+        )
+        fast_lm = _make_lm(fast_cfg)
+    dspy.configure(lm=reasoning_lm, adapter=dspy.JSONAdapter(), track_usage=True)
+    _stage_models = (fast_lm, reasoning_lm)
+    print(f"[models] resolver={reasoning_cfg.model}; fast={fast_id or '(single-model mode)'}", flush=True)
+    return reasoning_lm, reasoning_cfg
