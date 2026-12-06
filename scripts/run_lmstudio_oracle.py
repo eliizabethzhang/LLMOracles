@@ -56,6 +56,11 @@ def main() -> None:
     # Import after setting the key because retrieval snapshots it on import.
     from polymarket_oracle import controlled_retrieval as retrieval_module
     from polymarket_oracle.controlled_retrieval import ControlledWebRetriever
+    
+    ############################# TO CHANGE
+    from polymarket_oracle.fast_retrieval import FastControlledWebRetriever
+    ################################
+
     from polymarket_oracle.evidence_grounded_oracle import (
         EvidenceGroundedOracle,
     )

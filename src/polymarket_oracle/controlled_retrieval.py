@@ -103,6 +103,11 @@ DEFAULT_TIMEOUT = 20
 DEFAULT_SEARCH_K = 10
 DEFAULT_PASSAGE_CHARS = 1800
 
+ARCHIVE_TIMEOUT = 15          # seconds per archive HTTP request
+ARCHIVE_RETRY_ATTEMPTS = 2    # attempts per archive HTTP request
+ARCHIVE_MIN_INTERVAL = 0.7    # min seconds between archive requests (shared)
+ARCHIVE_WORKERS = 3           # concurrent hit checks per query
+
 USER_AGENT = (
     "LLMOracleResearch/1.0 "
     "(controlled retrieval for academic evaluation)"
@@ -481,7 +486,7 @@ def _altra_compatible_search(query: str, *, k: int, searxng_url: str | None) -> 
         page = 1
         while len(rows) < k and page <= 2:
             if page > 1:
-                time.sleep(0.5)
+                time.sleep(0.1)
             response = _get_with_retry(
                 f"{searxng_url.rstrip('/')}/search",
                 params={
@@ -1262,6 +1267,13 @@ class ControlledWebRetriever:
         self.audit_store.save(doc)
         return doc
 
+    def _hit_priority(hit: SearchHit, terms: set[str]) -> tuple[int, float]:
+        text = f"{hit.title} {hit.snippet or ''} {hit.url}".lower()
+        overlap = sum(1 for t in terms if t in text)
+        bonus = {"official_primary": 2.0, "specialized": 1.5,
+                "independent_reporting": 1.0}.get(hit.source_type, 0.0)
+        return overlap, overlap + bonus
+
     def retrieve_as_of(
         self,
         *,
@@ -1271,10 +1283,14 @@ class ControlledWebRetriever:
         top_k: int = DEFAULT_SEARCH_K,
     ) -> list[RetrievedDocument]:
 
-        time.sleep(0.5)
+        time.sleep(0.1)
         # Search wide, then stop once top_k documents are ACCEPTED. Examining
         # only top_k search hits starves queries whose top results have no
         # archive snapshot.
+
+        terms = _query_terms(query)
+
+
         search_k = min(max(top_k * 4, 20), 40)
 
         hits = search_as_of(
@@ -1286,6 +1302,8 @@ class ControlledWebRetriever:
             provider=self.search_provider,
             searxng_url=self.searxng_url,
         )
+
+        print(f"[Log]: {len(hits)} sources found")
 
         accepted: list[RetrievedDocument] = []
         seen_urls: set[str] = set()

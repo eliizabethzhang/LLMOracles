@@ -67,6 +67,6 @@ def configure_dspy_lmstudio(path: Path = DEFAULT_SECRETS) -> tuple[dspy.LM, LMSt
         cache=False,
     )
     dspy.configure(lm=lm, adapter=dspy.JSONAdapter(), track_usage=True)
-    # dspy.configure(lm=lm, adapter=dspy.ChatAdapter(), track_usage=True)
+    
     return lm, config
 

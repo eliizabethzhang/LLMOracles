@@ -49,6 +49,8 @@ object exactly in the requested format.
 from __future__ import annotations
 
 import json
+import re
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from typing import Any, Literal, Optional, Protocol
 
@@ -58,6 +60,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from polymarket_oracle.rule_parser import RuleParser, ResolutionSpecification
 
 from dateutil import parser as dtparser
+
 
 def _to_date(value):
     if not value:
@@ -560,7 +563,7 @@ class CitationVerifier:
             if not decision.evidence_sufficient:
                 errors.append(
                     "non-abstaining resolution has evidence_sufficient=false"
-                )
+                )_extract_p
 
             if not decision.supporting_source_ids:
                 errors.append(
@@ -594,7 +597,7 @@ class CitationVerifier:
             "cited_passage_ids": sorted(cited_passage_ids),
             "cited_source_ids": sorted(cited_source_ids),
         }
-
+_extract_p
         if verified:
             return decision, audit
 
@@ -652,7 +655,11 @@ class EvidenceGroundedOracle:
         retriever: ControlledRetriever,
         *,
         top_k_per_query: int = 5,
+        extract_workers: int = 4,
+        max_extract: int = 8,
     ) -> None:
+        self.extract_workers = extract_workers
+        self.max_extract = max_extract
         self.rule_parser = RuleParser()
         self.query_generator = QueryGenerator()
         self.retriever = retriever
@@ -660,6 +667,84 @@ class EvidenceGroundedOracle:
         self.resolver = Resolver()
         self.citation_verifier = CitationVerifier()
         self.top_k_per_query = top_k_per_query
+
+    def _select_for_extraction(
+        self,
+        specification: ResolutionSpecification,
+        passages: list[RetrievedPassage],
+    ) -> list[RetrievedPassage]:
+        """One passage per source, ranked by cheap lexical overlap, capped."""
+        terms = {
+            t for t in re.findall(
+                r"[a-z0-9]+",
+                f"{specification.event} {specification.resolution_condition}".lower(),
+            )
+            if len(t) > 2
+        }
+
+        def score(p: RetrievedPassage) -> int:
+            text = p.text.lower()
+            return sum(1 for t in terms if t in text)
+
+        best: dict[str, RetrievedPassage] = {}
+        for p in passages:
+            if p.source_id not in best or score(p) > score(best[p.source_id]):
+                best[p.source_id] = p
+
+        ranked = sorted(best.values(), key=score, reverse=True)
+        return ranked[: self.max_extract]
+
+    def _extract_parallel(
+        self,
+        specification: ResolutionSpecification,
+        passages: list[RetrievedPassage],
+    ) -> list[dict[str, Any]]:
+        """Run the evidence extractor over passages concurrently.
+
+        Results keep the ranked input order. A failure on one passage (bad
+        JSON, validation error) drops that passage instead of the market.
+        """
+
+        def one(passage: RetrievedPassage):
+            try:
+                return self.evidence_extractor(
+                    specification=specification, passage=passage
+                )
+            except Exception as exc:  # noqa: BLE001
+                print(f"[extract] failed {passage.passage_id}: {exc}", flush=True)
+                return None
+
+        with ThreadPoolExecutor(max_workers=self.extract_workers) as pool:
+            results = list(pool.map(one, passages))
+
+        items: list[dict[str, Any]] = []
+        for extracted in results:
+            if extracted is None or not extracted.evidence.relevant:
+                continue
+            items.append({
+                "source_id": extracted.source_id,
+                "passage_id": extracted.passage_id,
+                **extracted.evidence.model_dump(),
+            })
+        return items
+
+    def _extract_in_waves(self, specification, passages, wave_size=3):
+        items = []
+        for i in range(0, len(passages), wave_size):
+            items += self._extract_parallel(specification, passages[i:i + wave_size])
+            usable = [it for it in items if _is_usable_evidence(it, specification)]
+
+            support: dict[str, set[str]] = {}
+            for it in usable:
+                if it["stance"] == "supports":
+                    for outcome in it["outcome_relevance"]:
+                        support.setdefault(outcome, set()).add(it["source_id"])
+            contradicted = any(it["stance"] == "contradicts" for it in usable)
+
+            agreed = [o for o, srcs in support.items() if len(srcs) >= 2]
+            if len(agreed) == 1 and len(support) == 1 and not contradicted:
+                break
+        return items
 
     def _abstention_record(
         self,
@@ -742,10 +827,6 @@ class EvidenceGroundedOracle:
         stored_passages: list[RetrievedPassage] = []
         seen_passage_ids: set[str] = set()
 
-        for n, passage in enumerate(stored_passages, start=1):
-            print(f"[extract] {n}/{len(stored_passages)} {passage.passage_id}", flush=True)
-            extracted = self.evidence_extractor(...)
-
         for query in queries:
 
             passages = self.retriever.retrieve(
@@ -818,25 +899,9 @@ class EvidenceGroundedOracle:
         # =============================================================
         # 4. EVIDENCE EXTRACTION
         # =============================================================
-        evidence_items: list[dict[str, Any]] = []
-
-        for passage in stored_passages:
-
-            extracted = self.evidence_extractor(
-                specification=specification,
-                passage=passage,
-            )
-
-            evidence = extracted.evidence
-
-            if not evidence.relevant:
-                continue
-
-            evidence_items.append({
-                "source_id": extracted.source_id,
-                "passage_id": extracted.passage_id,
-                **evidence.model_dump(),
-            })
+        to_extract = self._select_for_extraction(specification, stored_passages)
+        # evidence_items = self._extract_parallel(specification, to_extract)
+        evidence_items = self._extract_in_waves(specification, to_extract, wave_size=4)
 
         # Retrieved text existed, but nothing in it was rule-relevant.
         if not evidence_items:
@@ -887,7 +952,7 @@ class EvidenceGroundedOracle:
         resolution_prediction = self.resolver(
             question=market["question"],
             specification=specification,
-            evidence_items=evidence_items,
+            evidence_items=usable_evidence,
         )
 
         decision = resolution_prediction.decision
