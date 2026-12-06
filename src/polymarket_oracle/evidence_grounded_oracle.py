@@ -50,8 +50,9 @@ from __future__ import annotations
 
 import json
 import os
-import time
 import re
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from typing import Any, Literal, Optional, Protocol
 
@@ -60,6 +61,26 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from polymarket_oracle.rule_parser import RuleParser, ResolutionSpecification
 
+from dateutil import parser as dtparser
+
+
+def _to_date(value):
+    if not value:
+        return None
+    try:
+        return dtparser.parse(value, fuzzy=True).date()
+    except (ValueError, OverflowError):
+        return None
+
+def _event_date_matches(event_date, specification, tolerance_days: int = 1):
+    """True/False if comparable, None if the passage states no usable date."""
+    target = _to_date(specification.start_time or specification.deadline)
+    if target is None:
+        return True  # nothing to compare against
+    day = _to_date(event_date)
+    if day is None:
+        return None
+    return abs((day - target).days) <= tolerance_days
 
 # =====================================================================
 # RETRIEVAL TYPES
@@ -195,7 +216,18 @@ EvidenceQuality = Literal["high", "medium", "low"]
 
 
 class ExtractedEvidence(BaseModel):
-    """Evidence extracted from exactly one stored passage."""
+    """
+    Evidence extracted from exactly one stored passage.
+    
+    The passage must describe the SAME event instance as the specification:
+    same participants, same date, same competition and level (e.g. men's vs
+    women's) and same season. Set event_date to the date of the event the
+    passage describes, copied from the passage text or title, or null if none
+    is stated. Never infer a date. If it differs from the specification's
+    start_time/deadline date, or the passage concerns a different season or
+    level, set temporal_relevance="violated". If no date is stated, set
+    temporal_relevance="unclear".
+    """
 
     model_config = ConfigDict(extra="forbid")
 
@@ -206,6 +238,7 @@ class ExtractedEvidence(BaseModel):
     temporal_relevance: TemporalRelevance
     evidence_quality: EvidenceQuality
     passage_ids: list[str] = Field(default_factory=list)
+    event_date: str | None = None
 
     @field_validator("factual_claim")
     @classmethod
@@ -286,6 +319,13 @@ class EvidenceExtractor(dspy.Module):
             raise ValueError(
                 f"Evidence extractor invented outcomes: {invalid_outcomes}"
             )
+
+        if evidence.relevant and specification.task_type == "event_result":
+            match = _event_date_matches(evidence.event_date, specification)
+            if match is False:
+                evidence.temporal_relevance = "violated"
+            elif match is None and evidence.temporal_relevance == "satisfied":
+                evidence.temporal_relevance = "unclear"
 
         return dspy.Prediction(
             source_id=passage.source_id,
@@ -372,6 +412,20 @@ class ResolveMarket(dspy.Signature):
 
     decision: ResolutionDecision = dspy.OutputField()
 
+def _normalize_source_ids(
+    ids: list[str],
+    evidence_items: list[dict[str, Any]],
+) -> list[str]:
+    """Map any psg_ passage IDs the model returned back to their src_ IDs."""
+    passage_to_source = {
+        item["passage_id"]: item["source_id"] for item in evidence_items
+    }
+    out: list[str] = []
+    for value in ids:
+        value = passage_to_source.get(value, value)
+        if value not in out:
+            out.append(value)
+    return out
 
 class Resolver(dspy.Module):
     def __init__(self) -> None:
@@ -408,6 +462,13 @@ class Resolver(dspy.Module):
                 f"Allowed: {sorted(allowed_outcomes)}"
             )
 
+        decision.supporting_source_ids = _normalize_source_ids(
+            decision.supporting_source_ids, evidence_items
+        )
+        decision.contradicting_source_ids = _normalize_source_ids(
+            decision.contradicting_source_ids, evidence_items
+        )
+
         # Enforce a consistent abstention representation.
         if decision.outcome == "ABSTAIN":
             decision.evidence_sufficient = False
@@ -418,7 +479,6 @@ class Resolver(dspy.Module):
                 )
 
         return dspy.Prediction(decision=decision)
-
 
 # =====================================================================
 # CITATION VERIFIER
@@ -556,7 +616,6 @@ class CitationVerifier:
             "cited_passage_ids": sorted(cited_passage_ids),
             "cited_source_ids": sorted(cited_source_ids),
         }
-
         if verified:
             return decision, audit
 
@@ -592,6 +651,20 @@ FINAL_RESOLUTION_FIELDS = [
 ]
 
 
+def _is_usable_evidence(
+    item: dict[str, Any],
+    specification: ResolutionSpecification,
+) -> bool:
+    temporal = item["temporal_relevance"]
+
+    if temporal == "violated":
+        return False
+
+    if temporal == "unclear" and specification.task_type == "event_result":
+        return False
+
+    return True
+
 class EvidenceGroundedOracle:
     """Complete single-node evidence-grounded oracle."""
 
@@ -600,7 +673,11 @@ class EvidenceGroundedOracle:
         retriever: ControlledRetriever,
         *,
         top_k_per_query: int = 5,
+        extract_workers: int = 4,
+        max_extract: int = 8,
     ) -> None:
+        self.extract_workers = extract_workers
+        self.max_extract = max_extract
         self.rule_parser = RuleParser()
         self.query_generator = QueryGenerator()
         self.retriever = retriever
@@ -608,6 +685,119 @@ class EvidenceGroundedOracle:
         self.resolver = Resolver()
         self.citation_verifier = CitationVerifier()
         self.top_k_per_query = top_k_per_query
+
+    def _select_for_extraction(
+        self,
+        specification: ResolutionSpecification,
+        passages: list[RetrievedPassage],
+    ) -> list[RetrievedPassage]:
+        """One passage per source, ranked by cheap lexical overlap, capped."""
+        terms = {
+            t for t in re.findall(
+                r"[a-z0-9]+",
+                f"{specification.event} {specification.resolution_condition}".lower(),
+            )
+            if len(t) > 2
+        }
+
+        def score(p: RetrievedPassage) -> int:
+            text = p.text.lower()
+            return sum(1 for t in terms if t in text)
+
+        best: dict[str, RetrievedPassage] = {}
+        for p in passages:
+            if p.source_id not in best or score(p) > score(best[p.source_id]):
+                best[p.source_id] = p
+
+        ranked = sorted(best.values(), key=score, reverse=True)
+        return ranked[: self.max_extract]
+
+    def _extract_parallel(
+        self,
+        specification: ResolutionSpecification,
+        passages: list[RetrievedPassage],
+    ) -> list[dict[str, Any]]:
+        """Run the evidence extractor over passages concurrently.
+
+        Results keep the ranked input order. A failure on one passage (bad
+        JSON, validation error) drops that passage instead of the market.
+        """
+
+        def one(passage: RetrievedPassage):
+            try:
+                return self.evidence_extractor(
+                    specification=specification, passage=passage
+                )
+            except Exception as exc:  # noqa: BLE001
+                print(f"[extract] failed {passage.passage_id}: {exc}", flush=True)
+                return None
+
+        with ThreadPoolExecutor(max_workers=self.extract_workers) as pool:
+            results = list(pool.map(one, passages))
+
+        items: list[dict[str, Any]] = []
+        for extracted in results:
+            if extracted is None or not extracted.evidence.relevant:
+                continue
+            items.append({
+                "source_id": extracted.source_id,
+                "passage_id": extracted.passage_id,
+                **extracted.evidence.model_dump(),
+            })
+        return items
+
+    def _extract_in_waves(self, specification, passages, wave_size=3):
+        items = []
+        for i in range(0, len(passages), wave_size):
+            items += self._extract_parallel(specification, passages[i:i + wave_size])
+            usable = [it for it in items if _is_usable_evidence(it, specification)]
+
+            support: dict[str, set[str]] = {}
+            for it in usable:
+                if it["stance"] == "supports":
+                    for outcome in it["outcome_relevance"]:
+                        support.setdefault(outcome, set()).add(it["source_id"])
+            contradicted = any(it["stance"] == "contradicts" for it in usable)
+
+            agreed = [o for o, srcs in support.items() if len(srcs) >= 2]
+            if len(agreed) == 1 and len(support) == 1 and not contradicted:
+                break
+        return items
+
+    def _abstention_record(
+        self,
+        *,
+        market_id: str,
+        specification: ResolutionSpecification,
+        queries: list[str],
+        stored_passages: list[RetrievedPassage],
+        evidence_items: list[dict[str, Any]],
+        reason: str,
+    ) -> dict[str, Any]:
+        """Build the standard record for a pre-resolution abstention."""
+        return {
+            "market_id": market_id,
+            "specification": specification.model_dump(),
+            "queries": queries,
+            "stored_passages": [asdict(p) for p in stored_passages],
+            "evidence": evidence_items,
+            "rationale_claims": [],
+            "citation_audit": {
+                "verified": True,
+                "errors": [],
+                "cited_passage_ids": [],
+                "cited_source_ids": [],
+            },
+            "resolution": {
+                "outcome": "ABSTAIN",
+                "confidence": 0.0,
+                "evidence_sufficient": False,
+                "supporting_source_ids": [],
+                "contradicting_source_ids": [],
+                "temporal_conditions_satisfied": False,
+                "abstain_reason": reason,
+            },
+        }
 
     def run(self, market: dict[str, Any]) -> dict[str, Any]:
 
@@ -745,35 +935,80 @@ class EvidenceGroundedOracle:
         # =============================================================
         # 4. EVIDENCE EXTRACTION
         # =============================================================
+        stage = time.monotonic()
+        to_extract = self._select_for_extraction(specification, stored_passages)
+        evidence_items = self._extract_in_waves(specification, to_extract, wave_size=4)
+        timings["extraction"] = time.monotonic() - stage
 
-        stage = time.monotonic()
-        terms = set(re.findall(r"[a-z0-9]+", (market["question"] + " " + " ".join(queries)).lower()))
-        terms = {t for t in terms if len(t) > 2}
-        def rank(p):
-            words = set(re.findall(r"[a-z0-9]+", (p.text + " " + (p.title or "")).lower()))
-            return (len(terms & words) + (3 if p.source_type == "official_primary" else 0))
-        ranked = sorted(stored_passages, key=rank, reverse=True)
-        limit = max(1, min(12, int(os.getenv("ORACLE_MAX_PASSAGES", "6"))))
-        selected = []
-        seen_sources = set()
-        for passage in ranked:
-            if passage.source_id not in seen_sources:
-                selected.append(passage)
-                seen_sources.add(passage.source_id)
-            if len(selected) >= limit:
-                break
-        evidence_items = [asdict(passage) for passage in selected]
-        timings["ranking"] = time.monotonic() - stage
-        stage = time.monotonic()
+        # Retrieved text existed, but nothing in it was rule-relevant.
+        if not evidence_items:
+            return self._abstention_record(
+                market_id=market_id,
+                specification=specification,
+                queries=queries,
+                stored_passages=stored_passages,
+                evidence_items=[],
+                reason=(
+                    "Retrieved passages did not establish the evidence "
+                    "required by the resolution specification."
+                ),
+            )
+
+        # =============================================================
+        # 4b. TEMPORAL / EVENT-IDENTITY FILTER
+        # =============================================================
+        # Only evidence about the same dated event instance may reach the
+        # resolver. The full evidence_items list (including rejected items
+        # and their event_date / temporal_relevance) stays in the audit
+        # record.
+
+        usable_evidence = [
+            item for item in evidence_items
+            if _is_usable_evidence(item, specification)
+        ]
+
+        if not usable_evidence:
+            return self._abstention_record(
+                market_id=market_id,
+                specification=specification,
+                queries=queries,
+                stored_passages=stored_passages,
+                evidence_items=evidence_items,
+                reason=(
+                    "Relevant passages were found, but none could be tied "
+                    "to the specific event date in the market "
+                    "(date mismatch or unverifiable)."
+                ),
+            )
+
+        usable_passage_ids = {
+            passage_id
+            for item in usable_evidence
+            for passage_id in item.get("passage_ids", [])
+        }
+        selected = [
+            passage for passage in to_extract
+            if passage.passage_id in usable_passage_ids
+        ]
+        if not selected:
+            return self._abstention_record(
+                market_id=market_id,
+                specification=specification,
+                queries=queries,
+                stored_passages=stored_passages,
+                evidence_items=evidence_items,
+                reason="Extracted evidence did not map to stored passages.",
+            )
 
         # =============================================================
         # 5. RESOLUTION
         # =============================================================
 
+        stage = time.monotonic()
         resolution_prediction = self.resolver(
             question=market["question"],
             specification=specification,
-            evidence_items=evidence_items,
+            evidence_items=usable_evidence,
             evidence_cutoff=evidence_cutoff,
         )
         timings["resolver"] = time.monotonic() - stage

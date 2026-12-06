@@ -67,5 +67,6 @@ def configure_dspy_lmstudio(path: Path = DEFAULT_SECRETS) -> tuple[dspy.LM, LMSt
         cache=os.getenv("ORACLE_LM_CACHE", "1") == "1",
     )
     dspy.configure(lm=lm, adapter=dspy.JSONAdapter(), track_usage=True)
+    
     return lm, config
 

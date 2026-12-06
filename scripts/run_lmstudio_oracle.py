@@ -67,6 +67,11 @@ def main() -> None:
     # Import after setting the key because retrieval snapshots it on import.
     from polymarket_oracle import controlled_retrieval as retrieval_module
     from polymarket_oracle.controlled_retrieval import ControlledWebRetriever
+    
+    ############################# TO CHANGE
+    from polymarket_oracle.fast_retrieval import FastControlledWebRetriever
+    ################################
+
     from polymarket_oracle.evidence_grounded_oracle import (
         EvidenceGroundedOracle,
     )
@@ -81,6 +86,7 @@ def main() -> None:
         audit_db=str(args.audit_db),
         search_provider=search_config.provider,
         searxng_url=search_config.searxng_url or None,
+        allow_live_fallback=True,
     )
 
     oracle = EvidenceGroundedOracle(

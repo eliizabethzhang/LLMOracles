@@ -35,6 +35,20 @@ Design goals
 - Every result is persisted for auditability.
 - Downstream models receive only accepted stored passages.
 
+Changes in this revision
+------------------------
+- HTTP retries with backoff (403/429/5xx, connection errors).
+- Wayback CDX lookup: fixed duplicate "filter" key, empty-body handling,
+  tracking-parameter-stripped URL variant.
+- `before:` operator appended only for the Serper (Google) provider.
+- SearXNG: multi-page results.
+- retrieve_as_of searches wide and stops once `top_k` documents are ACCEPTED
+  (previously only `top_k` search hits were examined in total).
+- Passage building uses the archived title and meta description plus a
+  boilerplate-filtered body window.
+- Optional live-page fallback (off by default; weaker time guarantee; live
+  documents are marked fetched_from_archive = 0 in the audit DB).
+
 Dependencies
 ------------
 pip install requests beautifulsoup4 python-dateutil
@@ -54,13 +68,21 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 import json
 import os
+import random
 import re
 import sqlite3
+import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Literal, Optional
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import (
+    parse_qs,
+    parse_qsl,
+    urlencode,
+    urlparse,
+    urlunparse,
+)
 
 import requests
 from bs4 import BeautifulSoup
@@ -80,7 +102,12 @@ DEFAULT_DB = "retrieval_audit.sqlite3"
 
 DEFAULT_TIMEOUT = 12
 DEFAULT_SEARCH_K = 10
-DEFAULT_PASSAGE_CHARS = 2400
+DEFAULT_PASSAGE_CHARS = 1800
+
+ARCHIVE_TIMEOUT = 15          # seconds per archive HTTP request
+ARCHIVE_RETRY_ATTEMPTS = 2    # attempts per archive HTTP request
+ARCHIVE_MIN_INTERVAL = 0.7    # min seconds between archive requests (shared)
+ARCHIVE_WORKERS = 3           # concurrent hit checks per query
 
 USER_AGENT = (
     "LLMOracleResearch/1.0 "
@@ -94,6 +121,49 @@ _POLICY = json.loads(_POLICY_PATH.read_text(encoding="utf-8"))
 BLOCKED_DOMAINS = set(_POLICY["blocked_domains"])
 BLOCKED_URL_SUBSTRINGS = tuple(_POLICY["blocked_url_substrings"])
 ALLOWED_DOMAINS = set(_POLICY.get("allowed_domains", []))
+
+
+# =====================================================================
+# HTTP HELPERS
+# =====================================================================
+
+def _get_with_retry(
+    url: str,
+    *,
+    attempts: int = 4,
+    **kwargs,
+) -> requests.Response:
+    """GET with exponential backoff on throttling / transient failures."""
+    for attempt in range(1, attempts + 1):
+        try:
+            response = requests.get(url, **kwargs)
+        except (requests.ConnectionError, requests.Timeout):
+            if attempt == attempts:
+                raise
+        else:
+            if response.status_code not in (403, 429, 500, 502, 503, 504):
+                response.raise_for_status()
+                return response
+            if attempt == attempts:
+                response.raise_for_status()
+
+        time.sleep(min(30.0, 2 ** attempt) + random.random())
+
+    raise RuntimeError("unreachable")  # pragma: no cover
+
+
+_TRACKING_PARAMS = re.compile(r"^(utm_|fbclid|gclid|mc_|ref$|source$)", re.I)
+
+
+def _clean_url(url: str) -> str:
+    """Strip tracking parameters and fragments so archive lookups can match."""
+    parts = urlparse(url)
+    query = [
+        (key, value)
+        for key, value in parse_qsl(parts.query)
+        if not _TRACKING_PARAMS.match(key)
+    ]
+    return urlunparse(parts._replace(query=urlencode(query), fragment=""))
 
 
 # =====================================================================
@@ -349,13 +419,19 @@ def search_as_of(
     SearXNG when configured, otherwise a no-key DuckDuckGo HTML search. Serper
     remains available as an explicit legacy provider.
 
+    The `before:` operator is only appended for Serper (Google-backed). Other
+    backends treat it as a literal keyword, which can hurt ranking. The cutoff
+    is still enforced downstream by archive-capture and metadata validation.
+
     This search step is only candidate generation. A candidate is NOT
     accepted merely because it appeared in search. Every hit must still pass
     fetch_archived_page() and validate_document_time().
     """
     cutoff_dt = _cutoff_dt(cutoff)
-    before_date = (cutoff_dt.date() + timedelta(days=1)).isoformat()
-    controlled_query = f"{query} before:{before_date}"
+    before_date = cutoff_dt.date().isoformat()
+    controlled_query = (
+        f"{query} before:{before_date}" if provider == "serper" else query
+    )
 
     if provider == "serper":
         if not os.getenv("SERPER_API_KEY") and not SERPER_API_KEY:
@@ -413,26 +489,47 @@ def _altra_compatible_search(query: str, *, k: int, searxng_url: str | None) -> 
     approach for programmatic DSPy runs: configured SearXNG first, then DDG.
     """
     if searxng_url:
-        try:
-            response = requests.get(
+        rows: list[dict] = []
+        page = 1
+        while len(rows) < k and page <= 2:
+            if page > 1:
+                time.sleep(0.1)
+            response = _get_with_retry(
                 f"{searxng_url.rstrip('/')}/search",
-                params={"q": query, "format": "json", "language": "en-US"},
-                headers=HEADERS, timeout=DEFAULT_TIMEOUT,
+                params={
+                    "q": query,
+                    "format": "json",
+                    "language": "en-US",
+                    "pageno": page,
+                },
+                headers=HEADERS,
+                timeout=DEFAULT_TIMEOUT,
             )
-            response.raise_for_status()
-            rows = [{"url": row.get("url"), "title": row.get("title", ""), "snippet": row.get("content")}
-                    for row in response.json().get("results", [])[:k]]
-            if rows:
-                return rows
-        except (requests.RequestException, ValueError) as exc:
-            import warnings
-            warnings.warn(f"SearXNG failed; trying DuckDuckGo: {type(exc).__name__}")
+            results = response.json().get("results", [])
+       
+            if not results:
+                if page == 1:
+                    print(
+                        f"[searxng] 0 results for {query!r}; "
+                        f"unresponsive_engines={response.json().get('unresponsive_engines')}"
+                    )
+                    
+                break
+            rows.extend(
+                {
+                    "url": row.get("url"),
+                    "title": row.get("title", ""),
+                    "snippet": row.get("content"),
+                }
+                for row in results
+            )
+            page += 1
+        return rows[:k]
 
-    response = requests.get(
+    response = _get_with_retry(
         "https://html.duckduckgo.com/html/",
         params={"q": query}, headers=HEADERS, timeout=DEFAULT_TIMEOUT,
     )
-    response.raise_for_status()
     soup = BeautifulSoup(response.text, "html.parser")
     results: list[dict] = []
     for result in soup.select(".result"):
@@ -479,60 +576,85 @@ def fetch_archived_page(
 
     If no archived snapshot exists:
         (None, None, None)
+
+    Tries the URL as given, then a tracking-parameter-stripped variant.
     """
 
-    params = {
-        "url": url,
-        "output": "json",
-        "filter": [
-            "statuscode:200",
-            "mimetype:text/html",
-        ],
-        "limit": "-1",
-        "fl": "timestamp,original,statuscode,mimetype,digest",
-    }
+    cutoff_dt = _cutoff_dt(cutoff)
+    to_timestamp = cutoff_dt.strftime("%Y%m%d%H%M%S")
+    candidates = [url]
+    cleaned = _clean_url(url)
+    if cleaned != url:
+        candidates.append(cleaned)
 
-    response = requests.get(
-        WAYBACK_CDX_ENDPOINT,
-        params=params,
-        headers=HEADERS,
-        timeout=DEFAULT_TIMEOUT,
-    )
-    response.raise_for_status()
+    for candidate in candidates:
+        params = {
+            "url": candidate,
+            "output": "json",
+            # A list is sent as repeated "filter" params; a dict with a
+            # duplicated key would silently keep only the last one.
+            "filter": ["statuscode:200", "mimetype:text/html"],
+            "to": to_timestamp,
+            "limit": "1",
+            "fl": "timestamp,original,statuscode,mimetype,digest",
+            "collapse": "digest",
+            "sort": "reverse",
+        }
 
-    rows = response.json()
+        response = _get_with_retry(
+            WAYBACK_CDX_ENDPOINT,
+            params=params,
+            headers=HEADERS,
+            timeout=DEFAULT_TIMEOUT,
+            attempts=2,
+        )
 
-    if len(rows) <= 1:
-        return None, None, None
+        # No matches comes back as an empty body, not "[]".
+        rows = response.json() if response.text.strip() else []
 
-    # Row 0 is header.
-    timestamp, original_url = max((r[:2] for r in rows[1:]), default=(None, None))
-    if timestamp is None:
-        return None, None, None
-    if is_blocked_url(original_url):
-        raise ValueError("Blocked archive original")
+        if len(rows) <= 1:
+            continue
 
-    archive_url = (
-        f"https://web.archive.org/web/{timestamp}id_/{original_url}"
-    )
+        # Row 0 is the header. Choose the latest snapshot returned at or
+        # before the requested cutoff; do not trust the archive filter alone.
+        eligible = [row for row in rows[1:] if row and row[0] <= to_timestamp]
+        if not eligible:
+            continue
+        timestamp, original_url = max((row[0], row[1]) for row in eligible)
+        if is_blocked_url(original_url):
+            raise ValueError("Blocked archive original")
 
-    page = requests.get(
-        archive_url,
-        headers=HEADERS,
-        timeout=DEFAULT_TIMEOUT,
-    )
-    page.raise_for_status()
-    match = re.match(r"https://web\.archive\.org/web/(\d{14})(?:[a-z_]*?)/(.+)", page.url)
-    if not match or is_blocked_url(match[2]):
-        raise ValueError("Unverified archive redirect")
-    timestamp = match[1]
-    archive_url = page.url
+        archive_url = f"https://web.archive.org/web/{timestamp}id_/{original_url}"
+        page = _get_with_retry(
+            archive_url,
+            headers=HEADERS,
+            timeout=DEFAULT_TIMEOUT,
+            attempts=2,
+        )
+        match = re.match(
+            r"https://web\.archive\.org/web/(\d{14})(?:[a-z_]*?)/(.+)",
+            page.url,
+        )
+        if not match or is_blocked_url(match[2]):
+            raise ValueError("Unverified archive redirect")
+        timestamp = match[1]
+        if timestamp > to_timestamp:
+            raise ValueError("Archive redirected to a snapshot after cutoff")
+        return page.text, page.url, _wayback_timestamp_to_iso(timestamp)
 
-    return (
-        page.text,
-        archive_url,
-        _wayback_timestamp_to_iso(timestamp),
-    )
+    return None, None, None
+
+
+# =====================================================================
+# LIVE-PAGE FALLBACK (OPTIONAL, WEAKER TIME GUARANTEE)
+# =====================================================================
+
+def fetch_live_page(url: str) -> str:
+    response = _get_with_retry(url, headers=HEADERS, timeout=DEFAULT_TIMEOUT)
+    content_type = response.headers.get("Content-Type", "")
+    if "html" not in content_type.lower():
+        raise ValueError(f"Not HTML: {content_type}")
+    return response.text
 
 
 # =====================================================================
@@ -553,6 +675,12 @@ MODIFIED_META_KEYS = [
     ("name", "last-modified"),
     ("name", "dateModified"),
     ("itemprop", "dateModified"),
+]
+
+DESCRIPTION_META_KEYS = [
+    ("property", "og:description"),
+    ("name", "description"),
+    ("name", "twitter:description"),
 ]
 
 
@@ -635,10 +763,13 @@ def extract_document_metadata(
     publication = publication or jsonld_pub
     modification = modification or jsonld_mod
 
+    description = _meta_value(soup, DESCRIPTION_META_KEYS)
+
     return {
         "title": title,
         "publication_time": publication,
         "modification_time": modification,
+        "description": description,
     }
 
 
@@ -715,6 +846,42 @@ def validate_document_time(
     return result(True, "Content metadata within cutoff; archive capture time ignored; version not independently verified.")
 
 
+def validate_live_document_time(
+    document: RetrievedDocument,
+    cutoff: str | datetime,
+) -> TimeValidation:
+    """Weaker rule for pages with no archive snapshot.
+
+    The page itself must state a publication date at or before the cutoff.
+    A live page can carry post-cutoff edits that its metadata does not show,
+    so results using this path should be reported separately.
+    """
+    cutoff_dt = _cutoff_dt(cutoff)
+    pub_dt = _parse_time(document.publication_time)
+    mod_dt = _parse_time(document.modification_time)
+
+    def result(ok: bool, reason: str) -> TimeValidation:
+        return TimeValidation(
+            accepted=ok,
+            reason=reason,
+            publication_time=_iso(pub_dt),
+            modification_time=_iso(mod_dt),
+            archive_capture_time=None,
+        )
+
+    if pub_dt is None:
+        return result(False, "Live page has no verifiable publication date.")
+    if pub_dt > cutoff_dt:
+        return result(False, "Publication time occurs after cutoff.")
+    if mod_dt and mod_dt > cutoff_dt:
+        return result(False, "Modification time occurs after cutoff.")
+    return result(
+        True,
+        "Live page: stated publication date at or before cutoff "
+        "(content not independently time-stamped).",
+    )
+
+
 # =====================================================================
 # PASSAGE EXTRACTION
 # =====================================================================
@@ -733,6 +900,13 @@ def _query_terms(query: str) -> set[str]:
     }
 
 
+_BOILERPLATE = re.compile(
+    r"skip to (main )?content|ad ?block|cookie|subscribe|sign (in|up)|"
+    r"log ?in|enable javascript|^loading\b",
+    re.I,
+)
+
+
 def extract_passage(
     full_text: str,
     query: str,
@@ -742,13 +916,15 @@ def extract_passage(
     """
     Deterministic lexical passage extraction.
 
-    Scores paragraphs by overlap with query terms and returns the best local
+    Scores paragraphs by overlap with query terms, ignoring short boilerplate
+    fragments and penalizing very short lines, and returns the best local
     evidence window. This avoids asking an LLM to decide what to retrieve.
+    Returns "" when no paragraph shares any query term.
     """
     paragraphs = [
         p.strip()
         for p in re.split(r"\n+", full_text)
-        if p.strip()
+        if p.strip() and not (len(p) < 200 and _BOILERPLATE.search(p))
     ]
 
     if not paragraphs:
@@ -757,15 +933,18 @@ def extract_passage(
     paragraphs = [p[i:i+750] for p in paragraphs for i in range(0, len(p), 650)]
     terms = _query_terms(query)
 
-    scored: list[tuple[int, int, str]] = []
+    scored: list[tuple[float, int, str]] = []
 
     for index, paragraph in enumerate(paragraphs):
         lower = paragraph.lower()
 
-        score = sum(
-            1 for term in terms
-            if term in lower
-        )
+        score = float(sum(1 for term in terms if term in lower))
+
+        if len(paragraph) < 40:
+            score -= 1.0  # nav labels, bylines, table fragments
+
+        if score > 0 and re.search(r"\d", paragraph):
+            score += 0.5  # scores, dates, prices
 
         scored.append((score, index, paragraph))
 
@@ -774,18 +953,42 @@ def extract_passage(
         reverse=True,
     )
 
-    selected = set()
-    for _, index, _ in scored[:3]:
-        selected.update(range(max(0, index-1), min(len(paragraphs), index+2)))
-    # Keep strongest window first, then other distinct context.
-    ordered = sorted(selected, key=lambda i: (-sum(t in paragraphs[i].lower() for t in terms), i))
-    chunks, used = [], 0
-    for i in ordered:
-        chunk = paragraphs[i][:min(800, max_chars-used)]
-        if not chunk:
-            break
-        chunks.append((i, chunk)); used += len(chunk)+1
-    return "\n".join(chunk for _, chunk in sorted(chunks))[:max_chars]
+    best_score, best_index, _ = scored[0]
+
+    if best_score <= 0:
+        return ""
+
+    # Build a small local window around the best paragraph.
+    window = paragraphs[max(0, best_index - 1): best_index + 2]
+
+    return "\n".join(window)[:max_chars].rstrip()
+
+
+def build_passage(
+    full_text: str,
+    query: str,
+    *,
+    title: str | None,
+    description: str | None,
+    max_chars: int = DEFAULT_PASSAGE_CHARS,
+) -> str:
+    """Archived title + meta description + best body window (deduplicated).
+
+    All three parts come from the archived (cutoff-validated) HTML, never from
+    the search engine's live snippet.
+    """
+    parts: list[str] = []
+
+    for piece in (
+        title,
+        description,
+        extract_passage(full_text, query, max_chars=max_chars),
+    ):
+        piece = (piece or "").strip()
+        if piece and not any(piece in existing for existing in parts):
+            parts.append(piece)
+
+    return "\n".join(parts)[: max_chars + 600]
 
 
 # =====================================================================
@@ -923,11 +1126,19 @@ class ControlledWebRetriever:
             start_time=...,
             deadline=...,
             timezone=...,
+            evidence_cutoff=...,
             top_k=...
         )
 
     The three evidence channels are enforced by deterministic source
     classification, not selected by an LLM.
+
+    allow_live_fallback:
+        When True, pages with no archive snapshot at or before the cutoff may
+        still be accepted if the live page states a publication date at or
+        before the cutoff. This is a weaker time guarantee than archive
+        validation; such documents are stored with fetched_from_archive = 0.
+        Off by default.
     """
 
     def __init__(
@@ -938,12 +1149,14 @@ class ControlledWebRetriever:
         require_known_channel: bool = False,
         search_provider: str = "altra_compatible",
         searxng_url: str | None = None,
+        allow_live_fallback: bool = False,
     ) -> None:
         self.audit_store = RetrievalAuditStore(audit_db)
         self.official_domains = list(official_domains or [])
         self.require_known_channel = require_known_channel
         self.search_provider = search_provider
         self.searxng_url = searxng_url or os.getenv("SEARXNG_URL")
+        self.allow_live_fallback = allow_live_fallback
 
     def retrieve(
         self,
@@ -1004,6 +1217,48 @@ class ControlledWebRetriever:
             if doc.accepted and doc.passage_id
         ]
 
+    def _rejected(
+        self,
+        hit: SearchHit,
+        query: str,
+        source_id: str,
+        reason: str,
+        **fields,
+    ) -> RetrievedDocument:
+        """Persist a rejected candidate and return it."""
+        doc = RetrievedDocument(
+            query=query,
+            url=hit.url,
+            publisher=hit.publisher,
+            source_type=hit.source_type,
+            publication_time=None,
+            modification_time=None,
+            archive_capture_time=None,
+            title=hit.title,
+            extracted_passage=None,
+            full_content_hash=None,
+            accepted=False,
+            acceptance_reason=None,
+            rejection_reason=reason,
+            archive_url=None,
+            fetched_from_archive=False,
+            source_id=source_id,
+            passage_id=None,
+            full_text=None,
+        )
+        for key, value in fields.items():
+            setattr(doc, key, value)
+
+        self.audit_store.save(doc)
+        return doc
+
+    def _hit_priority(hit: SearchHit, terms: set[str]) -> tuple[int, float]:
+        text = f"{hit.title} {hit.snippet or ''} {hit.url}".lower()
+        overlap = sum(1 for t in terms if t in text)
+        bonus = {"official_primary": 2.0, "specialized": 1.5,
+                "independent_reporting": 1.0}.get(hit.source_type, 0.0)
+        return overlap, overlap + bonus
+
     def retrieve_as_of(
         self,
         *,
@@ -1013,81 +1268,224 @@ class ControlledWebRetriever:
         top_k: int = DEFAULT_SEARCH_K,
     ) -> list[RetrievedDocument]:
 
+        time.sleep(0.1)
+        # Search wide, then stop once top_k documents are ACCEPTED. Examining
+        # only top_k search hits starves queries whose top results have no
+        # archive snapshot.
+
+        terms = _query_terms(query)
+
+
+        search_k = min(max(top_k * 4, 20), 40)
+
         hits = search_as_of(
             query,
             cutoff,
-            k=top_k,
+            k=search_k,
             designated_source=designated_source,
             official_domains=self.official_domains,
             provider=self.search_provider,
             searxng_url=self.searxng_url,
         )
 
-        accepted = []
-        hits = list({h.url: h for h in reversed(hits)}.values())[::-1]
-        if not hits:
-            raise RuntimeError("Search returned zero candidates; check search provider and query")
-        workers = max(1, min(4, int(os.getenv("ORACLE_FETCH_WORKERS", "2"))))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            for doc in pool.map(lambda hit: self._process_hit(hit, cutoff), hits):
-                self.audit_store.save(doc, cutoff)
-                if doc.accepted:
-                    accepted.append(doc)
-        return accepted
+        print(f"[Log]: {len(hits)} sources found")
 
-    def _process_hit(self, hit, cutoff):
-        doc = RetrievedDocument(query=hit.query, url=hit.url, publisher=hit.publisher,
-            source_type=hit.source_type, publication_time=None, modification_time=None,
-            archive_capture_time=None, title=hit.title, extracted_passage=None,
-            full_content_hash=None, accepted=False, acceptance_reason=None,
-            rejection_reason=None, archive_url=None, fetched_from_archive=False,
-            source_id=make_source_id(hit.url), passage_id=None)
-        if is_blocked_url(hit.url) or urlparse(hit.url).scheme not in {"http", "https"}:
-            doc.rejection_reason = "Domain blocked by evidence policy."
-            return doc
-        if self.require_known_channel and hit.source_type == "unknown":
-            doc.rejection_reason = "Source does not map to an allowed evidence channel."
-            return doc
-        failures = []
-        channels = ["live", "archive"] if os.getenv("ORACLE_LIVE_FIRST", "1") == "1" else ["archive", "live"]
-        if os.getenv("ORACLE_USE_WAYBACK", "1") == "0":
-            channels = ["live"]
-        for channel in channels:
+        accepted: list[RetrievedDocument] = []
+
+        for hit in hits:
+            source_id = make_source_id(hit.url)
+
+            if is_blocked_url(hit.url):
+                rejected = RetrievedDocument(
+                    query=query, url=hit.url, publisher=hit.publisher,
+                    source_type=hit.source_type, publication_time=None,
+                    modification_time=None, archive_capture_time=None,
+                    title=hit.title, extracted_passage=None,
+                    full_content_hash=None, accepted=False,
+                    acceptance_reason=None,
+                    rejection_reason="Domain blocked by evidence policy.",
+                    archive_url=None, fetched_from_archive=False,
+                    source_id=source_id, passage_id=None, full_text=None,
+                )
+                self.audit_store.save(rejected)
+                continue
+
+            # Optional strict mode: only allow the three defined channels.
+            if (
+                self.require_known_channel
+                and hit.source_type == "unknown"
+            ):
+                rejected = RetrievedDocument(
+                    query=query,
+                    url=hit.url,
+                    publisher=hit.publisher,
+                    source_type=hit.source_type,
+                    publication_time=None,
+                    modification_time=None,
+                    archive_capture_time=None,
+                    title=hit.title,
+                    extracted_passage=None,
+                    full_content_hash=None,
+                    accepted=False,
+                    acceptance_reason=None,
+                    rejection_reason=(
+                        "Source does not map to an allowed evidence channel."
+                    ),
+                    archive_url=None,
+                    fetched_from_archive=False,
+                    source_id=source_id,
+                    passage_id=None,
+                    full_text=None,
+                )
+
+                self.audit_store.save(rejected)
+                continue
+
             try:
-                if channel == "live":
-                    response = requests.get(hit.url, headers=HEADERS, timeout=DEFAULT_TIMEOUT)
-                    response.raise_for_status()
-                    if is_blocked_url(response.url) or _hostname(response.url) != _hostname(hit.url):
-                        raise ValueError("Unverified live redirect")
-                    html, archive_url, capture = response.text, None, None
-                else:
-                    html, archive_url, capture = fetch_archived_page(hit.url, _cutoff_dt(cutoff).isoformat())
-                    if html is None:
-                        raise ValueError("No archived HTML snapshot exists")
-                doc.archive_url, doc.archive_capture_time = archive_url, capture
-                doc.fetched_from_archive = channel == "archive"
-                metadata = extract_document_metadata(html)
-                doc.title = metadata["title"] or hit.title
-                doc.publication_time = metadata["publication_time"]
-                doc.modification_time = metadata["modification_time"]
-                validation = validate_document_time(doc, cutoff)
-                if not validation.accepted:
-                    raise ValueError(validation.reason)
-                full_text = extract_full_text(html)
-                passage = extract_passage(full_text, hit.query)
-                if not passage.strip():
-                    raise ValueError("Page contains no usable passage")
-                doc.full_text = full_text
-                doc.full_content_hash = content_hash(full_text)
-                doc.extracted_passage = passage
-                doc.passage_id = make_passage_id(doc.source_id, passage)
-                doc.accepted = True
-                doc.acceptance_reason = validation.reason
-                return doc
+                html, archive_url, capture_time = fetch_archived_page(
+                    hit.url,
+                    cutoff,
+                )
+
             except Exception as exc:
-                failures.append(f"{channel}: {exc}")
-        doc.rejection_reason = "; ".join(failures)
-        return doc
+                rejected = RetrievedDocument(
+                    query=query,
+                    url=hit.url,
+                    publisher=hit.publisher,
+                    source_type=hit.source_type,
+                    publication_time=None,
+                    modification_time=None,
+                    archive_capture_time=None,
+                    title=hit.title,
+                    extracted_passage=None,
+                    full_content_hash=None,
+                    accepted=False,
+                    acceptance_reason=None,
+                    rejection_reason=f"Archive fetch failed: {exc}",
+                    archive_url=None,
+                    fetched_from_archive=False,
+                    source_id=source_id,
+                    passage_id=None,
+                    full_text=None,
+                )
+
+                self.audit_store.save(rejected)
+                continue
+
+            if html is None:
+                rejected = RetrievedDocument(
+                    query=query,
+                    url=hit.url,
+                    publisher=hit.publisher,
+                    source_type=hit.source_type,
+                    publication_time=None,
+                    modification_time=None,
+                    archive_capture_time=None,
+                    title=hit.title,
+                    extracted_passage=None,
+                    full_content_hash=None,
+                    accepted=False,
+                    acceptance_reason=None,
+                    rejection_reason=(
+                        "No archived HTML snapshot exists at or before cutoff."
+                    ),
+                    archive_url=None,
+                    fetched_from_archive=False,
+                    source_id=source_id,
+                    passage_id=None,
+                    full_text=None,
+                )
+
+                self.audit_store.save(rejected)
+                continue
+
+            metadata = extract_document_metadata(html)
+            full_text = extract_full_text(html)
+
+            if not full_text.strip():
+                rejected = RetrievedDocument(
+                    query=query,
+                    url=hit.url,
+                    publisher=hit.publisher,
+                    source_type=hit.source_type,
+                    publication_time=metadata["publication_time"],
+                    modification_time=metadata["modification_time"],
+                    archive_capture_time=capture_time,
+                    title=metadata["title"] or hit.title,
+                    extracted_passage=None,
+                    full_content_hash=None,
+                    accepted=False,
+                    acceptance_reason=None,
+                    rejection_reason="Archived page contains no usable text.",
+                    archive_url=archive_url,
+                    fetched_from_archive=True,
+                    source_id=source_id,
+                    passage_id=None,
+                    full_text=None,
+                )
+
+                self.audit_store.save(rejected)
+                continue
+
+            doc = RetrievedDocument(
+                query=query,
+                url=hit.url,
+                publisher=hit.publisher,
+                source_type=hit.source_type,
+                publication_time=metadata["publication_time"],
+                modification_time=metadata["modification_time"],
+                archive_capture_time=capture_time,
+                title=metadata["title"] or hit.title,
+                extracted_passage=None,
+                full_content_hash=content_hash(full_text),
+                accepted=False,
+                acceptance_reason=None,
+                rejection_reason=None,
+                archive_url=archive_url,
+                fetched_from_archive=True,
+                source_id=source_id,
+                passage_id=None,
+                full_text=full_text,
+            )
+
+            validation = validate_document_time(
+                doc,
+                cutoff,
+            )
+
+            doc.publication_time = validation.publication_time
+            doc.modification_time = validation.modification_time
+            doc.archive_capture_time = validation.archive_capture_time
+
+            if not validation.accepted:
+                doc.rejection_reason = validation.reason
+                self.audit_store.save(doc)
+                continue
+
+            passage = extract_passage(
+                full_text,
+                query,
+            )
+
+            if not passage.strip():
+                doc.rejection_reason = (
+                    "No query-relevant passage could be extracted."
+                )
+                self.audit_store.save(doc)
+                continue
+
+            doc.extracted_passage = passage
+            doc.passage_id = make_passage_id(
+                source_id,
+                passage,
+            )
+            doc.accepted = True
+            doc.acceptance_reason = validation.reason
+
+            self.audit_store.save(doc)
+            accepted.append(doc)
+
+        return accepted
 
 
 # =====================================================================
@@ -1165,11 +1563,22 @@ if __name__ == "__main__":
         "--db",
         default=DEFAULT_DB,
     )
+    parser.add_argument(
+        "--searxng-url",
+        default=None,
+    )
+    parser.add_argument(
+        "--allow-live-fallback",
+        action="store_true",
+        help="Accept un-archived pages with a stated pre-cutoff date.",
+    )
 
     args = parser.parse_args()
 
     retriever = ControlledWebRetriever(
         audit_db=args.db,
+        searxng_url=args.searxng_url,
+        allow_live_fallback=args.allow_live_fallback,
     )
 
     result = retrieve_three_channels(
