@@ -135,6 +135,7 @@ def _get_with_retry(
     """GET with exponential backoff on throttling / transient failures."""
     for attempt in range(1, attempts + 1):
         try:
+            # response = requests.Session()
             response = requests.get(url, **kwargs)
         except (requests.ConnectionError, requests.Timeout):
             if attempt == attempts:

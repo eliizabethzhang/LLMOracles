@@ -50,7 +50,9 @@ from __future__ import annotations
 
 import json
 import re
-from concurrent.futures import ThreadPoolExecutor
+import time
+from urllib.parse import urlparse
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass
 from typing import Any, Literal, Optional, Protocol
 
@@ -72,13 +74,148 @@ def _to_date(value):
 
 def _event_date_matches(event_date, specification, tolerance_days: int = 1):
     """True/False if comparable, None if the passage states no usable date."""
-    target = _to_date(specification.start_time or specification.deadline)
+    target = _spec_target_date(specification)
     if target is None:
         return True  # nothing to compare against
     day = _to_date(event_date)
     if day is None:
         return None
     return abs((day - target).days) <= tolerance_days
+
+def _date_patterns(day) -> list[re.Pattern]:
+    forms = {
+        f"{day.strftime('%B')} {day.day}", f"{day.day} {day.strftime('%B')}",
+        f"{day.strftime('%b')} {day.day}", f"{day.day} {day.strftime('%b')}",
+        day.isoformat(), day.strftime("%m/%d/%Y"),
+        day.strftime("%d/%m/%Y"), day.strftime("%d.%m.%Y"),
+    }
+    return [
+        re.compile(rf"\b{re.escape(f.lower())}(?:st|nd|rd|th)?\b")
+        for f in forms
+    ]
+
+
+def _mentions_date(text: str, patterns: list[re.Pattern]) -> bool:
+    low = text.lower()
+    return any(pat.search(low) for pat in patterns)
+
+
+# ---------------------------------------------------------------------
+# Deterministic helpers (no LLM): target date, passage cleaning, result shape
+# ---------------------------------------------------------------------
+
+_ISO_DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
+
+
+def _spec_target_date(specification):
+    """The event date the evidence must match.
+
+    start_time / deadline when the parser filled them; otherwise an ISO date
+    written in the event or resolution condition. The parser often leaves
+    start_time null even though the event string reads "... match on
+    2026-02-18", which silently disabled every date check.
+    """
+    for value in (specification.start_time, specification.deadline):
+        day = _to_date(value)
+        if day:
+            return day
+    for text in (specification.event, specification.resolution_condition):
+        match = _ISO_DATE.search(text or "")
+        if match:
+            day = _to_date(match.group(0))
+            if day:
+                return day
+    return None
+
+
+# Lines that are page furniture, not evidence. They cost tokens and distract
+# small models (an ESPN passage was ~60% gambling disclaimer).
+_BOILERPLATE_LINE = re.compile(
+    r"gambling problem|gamblinghelp|\b1-800-|\bterms:|draftkings|sportsbook|"
+    r"eligibility restrictions|void in |copyright|\u00a9|all rights reserved|"
+    r"cookie|privacy policy|subscribe|sign (?:in|up)|log ?in\b|"
+    r"skip to (?:main )?content|enable javascript|ad ?block|"
+    r"^watch\b|^advertisement$",
+    re.I,
+)
+
+
+def _clean_passage_text(text: str, max_chars: int = 1500) -> str:
+    """Drop boilerplate lines and duplicates. The STORED passage is unchanged;
+    only the text sent to the model is cleaned."""
+    kept: list[str] = []
+    seen: set[str] = set()
+    for line in (text or "").splitlines():
+        line = re.sub(r"\s+", " ", line).strip()
+        if len(line) < 3 or _BOILERPLATE_LINE.search(line):
+            continue
+        key = line.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        kept.append(line)
+    cleaned = "\n".join(kept)[:max_chars].rstrip()
+    return cleaned or (text or "")[:max_chars]
+
+
+# "3-1", "83-72", "2 - 0" as a standalone score; not part of a date or phone.
+_SCORE_RE = re.compile(r"(?<![\d.\-])\d{1,3}\s*[-\u2013]\s*\d{1,3}(?![\d.\-])")
+
+_GENERIC_EVENT_TERMS = {
+    "the", "and", "vs", "versus", "will", "win", "wins", "won", "match",
+    "game", "result", "results", "between", "final", "score", "for", "with",
+    "from", "over", "against",
+}
+
+
+def _looks_like_result(
+    title: str | None,
+    text: str,
+    specification,
+    *,
+    min_coverage: float = 0.5,
+) -> bool:
+    """Cheap, high-precision test: does this passage look like a result page
+    for THIS event? Used only to FAST-ACCEPT past the LLM relevance gate, so
+    a false positive costs one extra extraction and a false negative falls
+    through to the normal gate. It never rejects anything.
+
+    All must hold: event_result task, a standalone score, at least
+    `min_coverage` of the event's distinctive name terms (5-letter prefixes,
+    so Milan/Milano and Inter/Internazionale match), and, when the event date
+    is known, a mention of that date.
+    """
+    if specification.task_type != "event_result":
+        return False
+
+    blob = f"{title or ''}\n{text}"
+    if not _SCORE_RE.search(blob):
+        return False
+
+    terms = {
+        t for t in re.findall(r"[a-z]{3,}", (specification.event or "").lower())
+        if t not in _GENERIC_EVENT_TERMS
+    }
+    if not terms:
+        return False
+
+    low = blob.lower()
+    hits = sum(1 for t in terms if re.search(rf"\b{re.escape(t[:5])}", low))
+    if hits / len(terms) < min_coverage:
+        return False
+
+    target = _spec_target_date(specification)
+    if target is not None and not _mentions_date(blob, _date_patterns(target)):
+        return False
+
+    return True
+
+
+def _as_bool(value) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "yes", "1")
+    return bool(value)
+
 
 # =====================================================================
 # RETRIEVAL TYPES
@@ -125,7 +262,7 @@ class ControlledRetriever(Protocol):
         start_time: str | None,
         deadline: str | None,
         timezone: str | None,
-        evidence_cutoff: str,
+        evidence_cutoff: str | None,
         top_k: int,
     ) -> list[RetrievedPassage]:
         ...
@@ -243,65 +380,180 @@ class ExtractedEvidence(BaseModel):
         return value or None
 
 
-class ExtractEvidence(dspy.Signature):
-    """Extract only resolution-relevant facts from one stored passage.
+class LLMEvidence(BaseModel):
+    """What the model emits for ONE passage (kept small to cut output tokens).
 
-    Use ONLY the supplied passage. Do not use model memory.
-
-    Do not resolve the market here.
-
-    If the passage contains a concrete fact needed to apply the resolution
-    condition, mark relevant=true and state that fact narrowly.
-
-    passage_ids must contain exactly the supplied passage_id when relevant.
-    If irrelevant, passage_ids must be [].
-
-    outcome_relevance must contain only exact strings from specification.outcomes.
+    The passage must describe the SAME event instance as the specification:
+    same participants, date, competition/level and season. event_date is the
+    date of the event the passage describes, copied from the passage text or
+    title; null if none is stated. Never infer a date.
     """
 
-    specification: ResolutionSpecification = dspy.InputField()
+    model_config = ConfigDict(extra="forbid")
 
-    source_id: str = dspy.InputField()
-    passage_id: str = dspy.InputField()
-    passage_text: str = dspy.InputField()
+    relevant: bool
+    factual_claim: str | None = None
+    stance: EvidenceStance
+    outcome_relevance: list[str] = Field(default_factory=list)
+    temporal_relevance: TemporalRelevance
+    evidence_quality: EvidenceQuality
+    event_date: str | None = None
+
+
+def _compact_spec(specification: ResolutionSpecification) -> str:
+    """Only the fields the extractor needs, as minified JSON.
+
+    Identical for every passage of a market, so it forms a shared prompt
+    prefix that LM Studio / llama.cpp can reuse from its prompt cache.
+    """
+    keep = (
+        "event", "resolution_condition", "outcomes", "threshold",
+        "start_time", "deadline", "timezone", "designated_source", "task_type",
+    )
+    data = specification.model_dump()
+    compact = {k: data[k] for k in keep if data.get(k) not in (None, "", [])}
+    return json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
+
+
+class ExtractEvidence(dspy.Signature):
+    """Extract resolution-relevant facts from ONE passage. Use only the
+    passage; do not use memory; do not resolve the market.
+
+    relevant=true when the passage states a concrete fact (a result, score,
+    number, date, announcement) about the SAME event instance (participants,
+    date, competition/level, season) that bears on the resolution condition.
+    A final score for the right event IS relevant even if the passage does not
+    restate the rules' fine print (for example "within 90 minutes"). Treat
+    name variants and abbreviations of the same team, person or organization
+    as the same entity. In an "A 3-1 B" headline, A's score is listed first.
+
+    Keep factual_claim under 15 words.
+
+    outcome_relevance: the outcome(s), as exact strings from the
+    specification's outcomes, that the passage's facts imply once any
+    threshold is applied. List exactly one outcome when the facts determine
+    it; list none when they do not. Never list every outcome. stance is
+    "supports" when the facts imply the outcome you listed.
+
+    Worked example. Market "Will Team A beat Team B on 2026-01-05?", outcomes
+    ["Yes","No"]. Passage title "Team B 3-1 Team A (Jan 5, 2026) Final Score".
+    Output: relevant=true, factual_claim="Team B beat Team A 3-1",
+    stance="supports", outcome_relevance=["No"],
+    temporal_relevance="satisfied", evidence_quality="high",
+    event_date="2026-01-05".
+
+    If the passage's date, season or level differs from the specification,
+    temporal_relevance="violated". If it states no date,
+    temporal_relevance="unclear". event_date: the date of the described
+    event, copied from the text or title, else null; never infer it.
+    """
+
+    specification_json: str = dspy.InputField(
+        desc="Compact resolution specification."
+    )
     passage_title: str | None = dspy.InputField()
     published_at: str | None = dspy.InputField()
+    passage_text: str = dspy.InputField()
 
-    evidence: ExtractedEvidence = dspy.OutputField()
+    evidence: LLMEvidence = dspy.OutputField()
+
+
+class RelevanceGate(dspy.Signature):
+    """Quick screen with HIGH RECALL: could this ONE passage help resolve the
+    market?
+
+    Answer true if the passage reports a result, score, number, date or
+    announcement about the same event (same participants and date), even if
+    it does not restate every detail of the rules (for example "within 90
+    minutes"). Treat name variants and abbreviations of the same team,
+    person or organization as the same entity. In an "A 3-1 B" headline,
+    A's score is listed first.
+
+    Answer false only for: previews or predictions with no result, a
+    different date, season or level, or general pages with no result for the
+    event. When unsure, answer true.
+    """
+
+    specification_json: str = dspy.InputField(
+        desc="Compact resolution specification."
+    )
+    passage_title: str | None = dspy.InputField()
+    passage_text: str = dspy.InputField()
+
+    relevant: bool = dspy.OutputField()
 
 
 class EvidenceExtractor(dspy.Module):
-    def __init__(self) -> None:
+    def __init__(self, use_gate: bool = True, verbose: bool = False) -> None:
         super().__init__()
-        self.extract = dspy.ChainOfThought(ExtractEvidence)
+        self.use_gate = use_gate
+        self.verbose = verbose
+        # Generation is the expensive part on a slow local model, so a
+        # yes/no gate runs first and the full structured extraction only
+        # runs for passages that pass it. Passages that obviously look like a
+        # result page for this event skip the LLM gate (_looks_like_result).
+        self.gate = dspy.Predict(RelevanceGate)
+        # Predict, not ChainOfThought: no extra "reasoning" output field.
+        self.extract = dspy.Predict(ExtractEvidence)
+
+    def _log_gate(self, passage: RetrievedPassage, verdict: str, how: str) -> None:
+        if self.verbose:
+            print(
+                f"[gate] {passage.passage_id[:12]} {verdict} ({how}) | "
+                f"{(passage.title or '')[:70]}",
+                flush=True,
+            )
 
     def forward(
         self,
         specification: ResolutionSpecification,
         passage: RetrievedPassage,
     ):
+        spec_json = _compact_spec(specification)
+
+        # Boilerplate wastes tokens and distracts small models. The stored
+        # passage (audit record) is unchanged; only the model input is cleaned.
+        text = _clean_passage_text(passage.text)
+
+        if self.use_gate:
+            if _looks_like_result(passage.title, text, specification):
+                self._log_gate(passage, "PASS", "fast-accept: score + names + date")
+            else:
+                gate = self.gate(
+                    specification_json=spec_json,
+                    passage_title=passage.title,
+                    passage_text=text,
+                )
+                passed = _as_bool(gate.relevant)
+                self._log_gate(passage, "PASS" if passed else "FAIL", "llm")
+                if not passed:
+                    return dspy.Prediction(
+                        source_id=passage.source_id,
+                        passage_id=passage.passage_id,
+                        evidence=ExtractedEvidence(
+                            relevant=False,
+                            stance="neutral",
+                            temporal_relevance="not_applicable",
+                            evidence_quality="low",
+                        ),
+                    )
+
         prediction = self.extract(
-            specification=specification,
-            source_id=passage.source_id,
-            passage_id=passage.passage_id,
-            passage_text=passage.text,
+            specification_json=spec_json,
             passage_title=passage.title,
             published_at=passage.published_at,
+            passage_text=text,
         )
 
-        evidence = prediction.evidence
+        llm_evidence = prediction.evidence
+        if not isinstance(llm_evidence, LLMEvidence):
+            llm_evidence = LLMEvidence.model_validate(llm_evidence)
 
-        if not isinstance(evidence, ExtractedEvidence):
-            evidence = ExtractedEvidence.model_validate(evidence)
-
-        if evidence.relevant:
-            if evidence.passage_ids != [passage.passage_id]:
-                raise ValueError(
-                    "Evidence extractor cited a passage other than the "
-                    "passage it was given."
-                )
-        else:
-            evidence.passage_ids = []
+        # passage_ids is set by code, never by the model.
+        evidence = ExtractedEvidence(
+            **llm_evidence.model_dump(),
+            passage_ids=[passage.passage_id] if llm_evidence.relevant else [],
+        )
 
         invalid_outcomes = [
             outcome
@@ -315,6 +567,23 @@ class EvidenceExtractor(dspy.Module):
             )
 
         if evidence.relevant and specification.task_type == "event_result":
+            # Code-verified date: small models often leave event_date null even
+            # when the title states it. If the passage itself mentions the
+            # target date, fill it in. A model-reported date that DISAGREES
+            # is left alone and caught by _event_date_matches below.
+            target = _spec_target_date(specification)
+            if (
+                target is not None
+                and not evidence.event_date
+                and evidence.temporal_relevance != "violated"
+                and _mentions_date(
+                    f"{passage.title or ''} {text}", _date_patterns(target)
+                )
+            ):
+                evidence.event_date = target.isoformat()
+                if evidence.temporal_relevance in ("unclear", "not_applicable"):
+                    evidence.temporal_relevance = "satisfied"
+
             match = _event_date_matches(evidence.event_date, specification)
             if match is False:
                 evidence.temporal_relevance = "violated"
@@ -563,7 +832,7 @@ class CitationVerifier:
             if not decision.evidence_sufficient:
                 errors.append(
                     "non-abstaining resolution has evidence_sufficient=false"
-                )_extract_p
+                )
 
             if not decision.supporting_source_ids:
                 errors.append(
@@ -597,7 +866,7 @@ class CitationVerifier:
             "cited_passage_ids": sorted(cited_passage_ids),
             "cited_source_ids": sorted(cited_source_ids),
         }
-_extract_p
+
         if verified:
             return decision, audit
 
@@ -633,6 +902,13 @@ FINAL_RESOLUTION_FIELDS = [
 ]
 
 
+TRUSTED_SOURCE_TYPES = {
+    "official_primary",
+    "specialized",
+    "independent_reporting",
+}
+
+
 def _is_usable_evidence(
     item: dict[str, Any],
     specification: ResolutionSpecification,
@@ -655,18 +931,127 @@ class EvidenceGroundedOracle:
         retriever: ControlledRetriever,
         *,
         top_k_per_query: int = 5,
-        extract_workers: int = 4,
+        extract_workers: int = 1,
         max_extract: int = 8,
+        early_stop: bool = True,
+        min_decisive_sources: int = 1,
+        debug_early_stop: bool = True,
+        drain_in_flight: bool = True,
+        relevance_gate: bool = True,
+        debug_gate: bool = True,
+        min_term_coverage: float = 0.4,
+        require_cutoff: bool = True,
     ) -> None:
+        self.require_cutoff = require_cutoff
+        self.min_term_coverage = min_term_coverage
+        self.drain_in_flight = drain_in_flight
+        self.debug_early_stop = debug_early_stop
+        self.early_stop = early_stop
+        self.min_decisive_sources = min_decisive_sources
         self.extract_workers = extract_workers
         self.max_extract = max_extract
         self.rule_parser = RuleParser()
         self.query_generator = QueryGenerator()
         self.retriever = retriever
-        self.evidence_extractor = EvidenceExtractor()
+        self.evidence_extractor = EvidenceExtractor(
+            use_gate=relevance_gate, verbose=debug_gate
+        )
         self.resolver = Resolver()
         self.citation_verifier = CitationVerifier()
         self.top_k_per_query = top_k_per_query
+
+    def _find_decisive(
+        self,
+        evidence_items: list[dict[str, Any]],
+        specification: ResolutionSpecification,
+        source_type_by_passage: dict[str, str | None],
+        explain: bool = False,
+        host_by_passage: dict[str, str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return evidence items that settle the market, or [] if none do.
+
+        An item is decisive when ALL hold:
+        - stance == "supports", evidence_quality == "high", has a claim
+        - it points at exactly ONE outcome
+        - temporal checks passed (date/season/level match was verified)
+        - its source is from a trusted channel (official_primary only when
+          the rules designate a source)
+        Then, across all usable evidence so far:
+        - decisive items agree on a single outcome
+        - nothing usable supports a different outcome or contradicts it
+        - at least `min_decisive_sources` distinct sources agree
+        """
+        usable = [
+            item for item in evidence_items
+            if _is_usable_evidence(item, specification)
+        ]
+
+        allowed = (
+            {"official_primary"}
+            if specification.designated_source
+            else TRUSTED_SOURCE_TYPES
+        )
+        needs_temporal = bool(
+            specification.start_time
+            or specification.deadline
+            or specification.task_type == "temporal_event"
+        )
+
+        decisive: list[dict[str, Any]] = []
+        reasons: list[str] = []
+        for item in usable:
+            tag = item["passage_id"][:12]
+            if item["stance"] != "supports":
+                reasons.append(f"{tag}: stance={item['stance']}")
+                continue
+            if item["evidence_quality"] != "high" or not item.get("factual_claim"):
+                reasons.append(f"{tag}: quality={item['evidence_quality']}")
+                continue
+            if len(item["outcome_relevance"]) != 1:
+                reasons.append(f"{tag}: outcomes={item['outcome_relevance']}")
+                continue
+            source_type = source_type_by_passage.get(item["passage_id"])
+            if source_type not in allowed:
+                host = (host_by_passage or {}).get(item["passage_id"], "?")
+                reasons.append(
+                    f"{tag}: {host} is {source_type} (need {sorted(allowed)})"
+                )
+                continue
+            temporal = item["temporal_relevance"]
+            if not (
+                temporal == "satisfied"
+                or (temporal == "not_applicable" and not needs_temporal)
+            ):
+                reasons.append(f"{tag}: temporal={temporal}")
+                continue
+            decisive.append(item)
+
+        if explain and self.debug_early_stop and not decisive:
+            print(
+                f"[early-stop] no decisive item among {len(evidence_items)} extracted "
+                f"({len(usable)} usable): " + (" | ".join(reasons) or "nothing relevant"),
+                flush=True,
+            )
+
+        outcomes = {item["outcome_relevance"][0] for item in decisive}
+        if len(outcomes) != 1:
+            return []
+        outcome = next(iter(outcomes))
+
+        for item in usable:
+            if item in decisive:
+                continue
+            if item["stance"] == "supports" and any(
+                o != outcome for o in item["outcome_relevance"]
+            ):
+                return []
+            if item["stance"] == "contradicts" and outcome in item["outcome_relevance"]:
+                return []
+
+        if len({item["source_id"] for item in decisive}) < self.min_decisive_sources:
+            return []
+
+        return decisive
 
     def _select_for_extraction(
         self,
@@ -686,13 +1071,177 @@ class EvidenceGroundedOracle:
             text = p.text.lower()
             return sum(1 for t in terms if t in text)
 
+        target = _spec_target_date(specification)
+        patterns = _date_patterns(target) if target else []
+
+        def dated(p: RetrievedPassage) -> bool:
+            return bool(patterns) and _mentions_date(
+                f"{p.title or ''} {p.text}", patterns
+            )
+
         best: dict[str, RetrievedPassage] = {}
         for p in passages:
             if p.source_id not in best or score(p) > score(best[p.source_id]):
                 best[p.source_id] = p
 
-        ranked = sorted(best.values(), key=score, reverse=True)
+        # A passage must mention most of the event's own terms (team names,
+        # competition...), not just generic words like "match" or "result".
+        event_terms = {
+            t for t in re.findall(r"[a-z0-9]+", specification.event.lower())
+            if len(t) > 2
+        }
+        coverage_terms = event_terms if len(event_terms) >= 3 else terms
+
+        def coverage(p: RetrievedPassage) -> float:
+            text = f"{p.title or ''} {p.text}".lower()
+            hits = sum(1 for t in coverage_terms if t in text)
+            return hits / max(len(coverage_terms), 1)
+
+        min_cov = getattr(self, "min_term_coverage", 0.4)
+        candidates = [
+            p for p in best.values()
+            if score(p) > 0 and coverage(p) >= min_cov
+        ]
+
+        channel_bonus = {
+            "official_primary": 3,
+            "specialized": 2,
+            "independent_reporting": 1,
+        }
+        ranked = sorted(
+            candidates,
+            key=lambda p: (
+                score(p)
+                + channel_bonus.get(p.source_type or "", 0)
+                + (4 if dated(p) else 0)
+                + (
+                    3
+                    if _looks_like_result(
+                        p.title, _clean_passage_text(p.text), specification
+                    )
+                    else 0
+                )
+            ),
+            reverse=True,
+        )
+        date_note = (
+            f"{sum(dated(p) for p in ranked)} mention {target.isoformat()}"
+            if target else "no date in specification"
+        )
+        print(
+            f"[select] {len(ranked)}/{len(passages)} sources kept "
+            f"(one passage per source; term coverage >= {min_cov:.0%}; {date_note})",
+            flush=True,
+        )
         return ranked[: self.max_extract]
+
+    def _extract_one(
+        self,
+        specification: ResolutionSpecification,
+        passage: RetrievedPassage,
+    ):
+        """One extraction call with timing and token accounting."""
+        started = time.monotonic()
+        try:
+            result = self.evidence_extractor(
+                specification=specification, passage=passage
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(
+                f"[extract] FAILED {passage.passage_id[:12]} after "
+                f"{time.monotonic() - started:.1f}s: {exc}",
+                flush=True,
+            )
+            return None
+
+        elapsed = time.monotonic() - started
+        prompt = completion = 0
+        try:
+            usage = result.get_lm_usage() or {}
+        except Exception:  # noqa: BLE001
+            usage = {}
+        for stats in usage.values():
+            prompt += stats.get("prompt_tokens", 0) or 0
+            completion += stats.get("completion_tokens", 0) or 0
+        rate = f"{completion / elapsed:.0f} tok/s" if elapsed and completion else "n/a"
+        print(
+            f"[extract] {passage.passage_id[:12]} {elapsed:.1f}s "
+            f"prompt={prompt} completion={completion} ({rate})",
+            flush=True,
+        )
+        if self.debug_early_stop:
+            ev = result.evidence
+            print(
+                f"[evidence] {passage.passage_id[:12]} relevant={ev.relevant} "
+                f"stance={ev.stance} outcomes={ev.outcome_relevance} "
+                f"quality={ev.evidence_quality} temporal={ev.temporal_relevance} "
+                f"event_date={ev.event_date!r} claim={ev.factual_claim!r}",
+                flush=True,
+            )
+        return result
+
+    def _extract_until_decisive(
+        self,
+        specification: ResolutionSpecification,
+        passages: list[RetrievedPassage],
+        evidence_items: list[dict[str, Any]],
+        source_type_by_passage: dict[str, str | None],
+    ) -> list[dict[str, Any]]:
+        """Rolling-window extraction with early stopping.
+
+        Keeps up to `extract_workers` LM Studio requests in flight. Whenever
+        one finishes, its evidence is appended to `evidence_items` and the
+        decisive check runs. Once evidence is decisive, no further passages
+        are submitted. With drain_in_flight=True the requests already sent are
+        still collected, so a late contradiction can cancel the early stop;
+        with False they are abandoned (faster, but they keep occupying LM
+        Studio slots until they finish).
+
+        Passages are consumed in the order given (best-ranked first).
+        Returns the decisive items, or [] if none.
+        """
+
+        def one(passage: RetrievedPassage):
+            return self._extract_one(specification, passage)
+
+        pending = list(passages)
+        in_flight: dict[Any, RetrievedPassage] = {}
+        decisive: list[dict[str, Any]] = []
+
+        pool = ThreadPoolExecutor(max_workers=self.extract_workers)
+        try:
+            while in_flight or (pending and not decisive):
+                while (
+                    pending
+                    and not decisive
+                    and len(in_flight) < self.extract_workers
+                ):
+                    passage = pending.pop(0)
+                    in_flight[pool.submit(one, passage)] = passage
+
+                done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+
+                for future in done:
+                    in_flight.pop(future)
+                    extracted = future.result()
+                    if extracted is None or not extracted.evidence.relevant:
+                        continue
+                    evidence_items.append({
+                        "source_id": extracted.source_id,
+                        "passage_id": extracted.passage_id,
+                        **extracted.evidence.model_dump(),
+                    })
+
+                if self.early_stop:
+                    decisive = self._find_decisive(
+                        evidence_items, specification, source_type_by_passage
+                    )
+                    if decisive and not self.drain_in_flight:
+                        break
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+        return decisive
 
     def _extract_parallel(
         self,
@@ -706,13 +1255,7 @@ class EvidenceGroundedOracle:
         """
 
         def one(passage: RetrievedPassage):
-            try:
-                return self.evidence_extractor(
-                    specification=specification, passage=passage
-                )
-            except Exception as exc:  # noqa: BLE001
-                print(f"[extract] failed {passage.passage_id}: {exc}", flush=True)
-                return None
+            return self._extract_one(specification, passage)
 
         with ThreadPoolExecutor(max_workers=self.extract_workers) as pool:
             results = list(pool.map(one, passages))
@@ -726,24 +1269,6 @@ class EvidenceGroundedOracle:
                 "passage_id": extracted.passage_id,
                 **extracted.evidence.model_dump(),
             })
-        return items
-
-    def _extract_in_waves(self, specification, passages, wave_size=3):
-        items = []
-        for i in range(0, len(passages), wave_size):
-            items += self._extract_parallel(specification, passages[i:i + wave_size])
-            usable = [it for it in items if _is_usable_evidence(it, specification)]
-
-            support: dict[str, set[str]] = {}
-            for it in usable:
-                if it["stance"] == "supports":
-                    for outcome in it["outcome_relevance"]:
-                        support.setdefault(outcome, set()).add(it["source_id"])
-            contradicted = any(it["stance"] == "contradicts" for it in usable)
-
-            agreed = [o for o, srcs in support.items() if len(srcs) >= 2]
-            if len(agreed) == 1 and len(support) == 1 and not contradicted:
-                break
         return items
 
     def _abstention_record(
@@ -784,13 +1309,16 @@ class EvidenceGroundedOracle:
     def run(self, market: dict[str, Any]) -> dict[str, Any]:
 
         market_id = str(market["market_id"])
-        evidence_cutoff = (
-            market.get("evidence_cutoff")
-            or market.get("resolved_at")
-            or market.get("closed_at")
-        )
-        if not evidence_cutoff:
-            raise ValueError(f"Market {market_id} has no fixed evidence cutoff")
+        if self.require_cutoff:
+            evidence_cutoff = (
+                market.get("evidence_cutoff")
+                or market.get("resolved_at")
+                or market.get("closed_at")
+            )
+            if not evidence_cutoff:
+                raise ValueError(f"Market {market_id} has no fixed evidence cutoff")
+        else:
+            evidence_cutoff = None  # source time is not restricted
 
         # =============================================================
         # 1. RULE PARSER
@@ -826,8 +1354,25 @@ class EvidenceGroundedOracle:
 
         stored_passages: list[RetrievedPassage] = []
         seen_passage_ids: set[str] = set()
+        extracted_source_ids: set[str] = set()
+        source_type_by_passage: dict[str, str | None] = {}
+        host_by_passage: dict[str, str] = {}
+        evidence_items: list[dict[str, Any]] = []
+        decisive_items: list[dict[str, Any]] = []
+        queries_executed: list[str] = []
+
+        # Queries run in priority order. After each one, its passages are
+        # extracted and checked; the first decisive evidence ends the loop,
+        # so remaining queries (and their web searches) never run.
+        run_started = time.monotonic()
 
         for query in queries:
+
+            print(
+                f"[query {len(queries_executed) + 1}/{len(queries)}] "
+                f"t={time.monotonic() - run_started:.1f}s start: {query!r}",
+                flush=True,
+            )
 
             passages = self.retriever.retrieve(
                 query=query,
@@ -838,6 +1383,9 @@ class EvidenceGroundedOracle:
                 evidence_cutoff=evidence_cutoff,
                 top_k=self.top_k_per_query,
             )
+            queries_executed.append(query)
+
+            new_passages: list[RetrievedPassage] = []
 
             for passage in passages:
 
@@ -864,6 +1412,43 @@ class EvidenceGroundedOracle:
 
                 seen_passage_ids.add(passage.passage_id)
                 stored_passages.append(passage)
+                source_type_by_passage[passage.passage_id] = passage.source_type
+                host_by_passage[passage.passage_id] = (
+                    urlparse(passage.url or "").hostname or "?"
+                )
+                new_passages.append(passage)
+
+            # Extract only sources not already examined by an earlier query.
+            fresh = [
+                p for p in new_passages
+                if p.source_id not in extracted_source_ids
+            ]
+            batch = self._select_for_extraction(specification, fresh)
+            extracted_source_ids.update(p.source_id for p in batch)
+            decisive_items = self._extract_until_decisive(
+                specification, batch, evidence_items, source_type_by_passage
+            )
+
+            print(
+                f"[query {len(queries_executed)}/{len(queries)}] "
+                f"t={time.monotonic() - run_started:.1f}s done: "
+                f"{len(new_passages)} new passages, {len(evidence_items)} relevant evidence total",
+                flush=True,
+            )
+
+            if self.early_stop:
+                if decisive_items:
+                    print(
+                        f"[early-stop] decisive evidence after query "
+                        f"{len(queries_executed)}/{len(queries)}: {query!r}",
+                        flush=True,
+                    )
+                    break
+                # Not decisive yet: log which gate blocked each item.
+                self._find_decisive(
+                    evidence_items, specification, source_type_by_passage,
+                    explain=True, host_by_passage=host_by_passage,
+                )
 
         # No evidence -> immediate abstention.
         if not stored_passages:
@@ -899,9 +1484,7 @@ class EvidenceGroundedOracle:
         # =============================================================
         # 4. EVIDENCE EXTRACTION
         # =============================================================
-        to_extract = self._select_for_extraction(specification, stored_passages)
-        # evidence_items = self._extract_parallel(specification, to_extract)
-        evidence_items = self._extract_in_waves(specification, to_extract, wave_size=4)
+        # (Extraction already ran per query inside the retrieval loop.)
 
         # Retrieved text existed, but nothing in it was rule-relevant.
         if not evidence_items:
@@ -952,7 +1535,7 @@ class EvidenceGroundedOracle:
         resolution_prediction = self.resolver(
             question=market["question"],
             specification=specification,
-            evidence_items=usable_evidence,
+            evidence_items=decisive_items or usable_evidence,
         )
 
         decision = resolution_prediction.decision
@@ -988,6 +1571,12 @@ class EvidenceGroundedOracle:
                 for claim in verified_decision.rationale_claims
             ],
             "citation_audit": citation_audit,
+            "queries_executed": queries_executed,
+            "early_stop": {
+                "triggered": bool(decisive_items),
+                "decisive_passage_ids": [i["passage_id"] for i in decisive_items],
+                "decisive_source_ids": sorted({i["source_id"] for i in decisive_items}),
+            },
             "resolution": final_resolution,
         }
 
@@ -1028,7 +1617,7 @@ class YourControlledRetriever:
         start_time: str | None,
         deadline: str | None,
         timezone: str | None,
-        evidence_cutoff: str,
+        evidence_cutoff: str | None,
         top_k: int,
     ) -> list[RetrievedPassage]:
 
@@ -1036,6 +1625,18 @@ class YourControlledRetriever:
             "Connect this method to your controlled retrieval."
         )
 
+
+# =====================================================================
+# EXAMPLE
+# =====================================================================
+
+if __name__ == "__main__":
+
+    print(
+        "Evidence-grounded oracle loaded successfully.\n"
+        "Next: connect YourControlledRetriever.retrieve() to your "
+        "existing controlled retrieval implementation."
+    )
 
 # =====================================================================
 # EXAMPLE

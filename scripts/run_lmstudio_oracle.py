@@ -42,6 +42,11 @@ def main() -> None:
     parser.add_argument("--secrets", type=Path, default=DEFAULT_SECRETS)
     parser.add_argument("--limit", type=int, default=30)
     parser.add_argument("--top-k", type=int, default=5)
+    parser.add_argument("--extract-workers", type=int, default=1)
+    parser.add_argument(
+        "--enforce-cutoff", action="store_true",
+        help="Restrict sources to those archived/published by the market cutoff.",
+    )
     args = parser.parse_args()
 
     # IMPORTANT: create directories before opening SQLite/output files
@@ -55,12 +60,7 @@ def main() -> None:
 
     # Import after setting the key because retrieval snapshots it on import.
     from polymarket_oracle import controlled_retrieval as retrieval_module
-    from polymarket_oracle.controlled_retrieval import ControlledWebRetriever
-    
-    ############################# TO CHANGE
     from polymarket_oracle.fast_retrieval import FastControlledWebRetriever
-    ################################
-
     from polymarket_oracle.evidence_grounded_oracle import (
         EvidenceGroundedOracle,
     )
@@ -71,24 +71,29 @@ def main() -> None:
 
     _, lm_config = configure_dspy_lmstudio(args.secrets)
 
-    retriever = ControlledWebRetriever(
+    retriever = FastControlledWebRetriever(
         audit_db=str(args.audit_db),
         search_provider=search_config.provider,
         searxng_url=search_config.searxng_url or None,
         allow_live_fallback=True,
+        enforce_cutoff=args.enforce_cutoff,
     )
 
     oracle = EvidenceGroundedOracle(
         retriever,
         top_k_per_query=args.top_k,
+        extract_workers=args.extract_workers,
+        require_cutoff=args.enforce_cutoff,
     )
 
-    cutoffs = {
-        str(row["market_id"]): row["evidence_cutoff"]
-        for row in read_jsonl(
-            PROJECT_ROOT / "data/evidence_cutoffs.jsonl"
-        )
-    }
+    cutoffs = {}
+    if args.enforce_cutoff:
+        cutoffs = {
+            str(row["market_id"]): row["evidence_cutoff"]
+            for row in read_jsonl(
+                PROJECT_ROOT / "data/evidence_cutoffs.jsonl"
+            )
+        }
 
     completed = set()
 
@@ -107,15 +112,17 @@ def main() -> None:
             if market_id in completed:
                 continue
 
-            if market_id not in cutoffs:
-                raise ValueError(
-                    f"Missing frozen evidence cutoff for market {market_id}"
-                )
-
-            inference_market = {
-                **market,
-                "evidence_cutoff": cutoffs[market_id],
-            }
+            if args.enforce_cutoff:
+                if market_id not in cutoffs:
+                    raise ValueError(
+                        f"Missing frozen evidence cutoff for market {market_id}"
+                    )
+                inference_market = {
+                    **market,
+                    "evidence_cutoff": cutoffs[market_id],
+                }
+            else:
+                inference_market = dict(market)
 
             result = oracle.run(inference_market)
 

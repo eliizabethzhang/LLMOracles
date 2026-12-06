@@ -22,8 +22,8 @@ OUTPUT_FILE = BASELINE / "predictions.jsonl"
 ERROR_FILE = BASELINE / "errors.jsonl"
 REPORT_FILE = BASELINE / "metrics.json"
 # MODEL = "google/gemma-4-12b-qat"
-MODEL = "unsloth/deepseek-v4-flash-0731"
-
+# MODEL = "unsloth/deepseek-v4-flash-0731"
+MODEL = "qwen3.5-4b-claude-4.6-opus-reasoning-distilled"
 
 
 SYSTEM_PROMPT = """

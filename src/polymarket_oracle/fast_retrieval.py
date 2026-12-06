@@ -34,7 +34,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout, as_completed
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 
 import requests
 from bs4 import BeautifulSoup
@@ -138,10 +138,16 @@ class FastControlledWebRetriever(ControlledWebRetriever):
         fetch_workers: int = 6,
         query_budget_s: float = 45.0,
         archive_min_interval: float = 0.4,
+        passage_chars: int = 1200,
+        enforce_cutoff: bool = True,
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
+        # False: no archive/publication/modification time rules. Pages are
+        # fetched live (archive only as a fallback for dead/blocked pages).
+        self.enforce_cutoff = enforce_cutoff
         self.max_candidates = max_candidates
+        self.passage_chars = passage_chars
         self.fetch_workers = fetch_workers
         self.query_budget_s = query_budget_s
         self.session = make_session()
@@ -206,28 +212,47 @@ class FastControlledWebRetriever(ControlledWebRetriever):
 
     # -- per-hit work (runs in worker threads; never writes to the DB) -------
     def _load_page(self, hit: SearchHit, cutoff, cutoff_dt: datetime) -> _Page:
-        key = (hit.url, str(cutoff))
+        key = (hit.url, str(cutoff) if self.enforce_cutoff else "live")
         cached = self._pages.get(key)
         if cached is not None:
             return cached
 
         page = _Page()
         html = None
-        try:
-            html, page.archive_url, page.capture_time = self._fetch_snapshot(hit.url, cutoff_dt)
-        except Exception as exc:  # noqa: BLE001
-            page.error = f"Archive fetch failed: {exc}"
-        page.from_archive = html is not None
 
-        if html is None:
-            if not page.error:
-                page.error = "No archived HTML snapshot exists at or before cutoff."
-            if self.allow_live_fallback:
+        if not self.enforce_cutoff:
+            # Live page first (one request, no archive.org rate limit); the
+            # most recent Wayback snapshot only if the live fetch fails.
+            try:
+                html = self._fetch_live(hit.url)
+            except Exception as exc:  # noqa: BLE001
+                page.error = f"Live fetch failed: {exc}"
+            if html is None:
                 try:
-                    html = self._fetch_live(hit.url)
-                    page.error = None
+                    html, page.archive_url, page.capture_time = self._fetch_snapshot(
+                        hit.url, cutoff_dt
+                    )
                 except Exception as exc:  # noqa: BLE001
-                    page.error = f"Live fetch failed: {exc}"
+                    page.error = f"{page.error}; archive fallback failed: {exc}"
+                if html is not None:
+                    page.from_archive = True
+                    page.error = None
+        else:
+            try:
+                html, page.archive_url, page.capture_time = self._fetch_snapshot(hit.url, cutoff_dt)
+            except Exception as exc:  # noqa: BLE001
+                page.error = f"Archive fetch failed: {exc}"
+            page.from_archive = html is not None
+
+            if html is None:
+                if not page.error:
+                    page.error = "No archived HTML snapshot exists at or before cutoff."
+                if self.allow_live_fallback:
+                    try:
+                        html = self._fetch_live(hit.url)
+                        page.error = None
+                    except Exception as exc:  # noqa: BLE001
+                        page.error = f"Live fetch failed: {exc}"
 
         if html is not None:
             page.meta, page.full_text = _extract_once(html)
@@ -259,19 +284,25 @@ class FastControlledWebRetriever(ControlledWebRetriever):
         if page.error:
             return doc
 
-        validation = (
-            cr.validate_document_time(doc, cutoff) if page.from_archive
-            else cr.validate_live_document_time(doc, cutoff)
-        )
-        doc.publication_time = validation.publication_time
-        doc.modification_time = validation.modification_time
-        doc.archive_capture_time = validation.archive_capture_time
-        if not validation.accepted:
-            doc.rejection_reason = validation.reason
-            return doc
+        if self.enforce_cutoff:
+            validation = (
+                cr.validate_document_time(doc, cutoff) if page.from_archive
+                else cr.validate_live_document_time(doc, cutoff)
+            )
+            doc.publication_time = validation.publication_time
+            doc.modification_time = validation.modification_time
+            doc.archive_capture_time = validation.archive_capture_time
+            if not validation.accepted:
+                doc.rejection_reason = validation.reason
+                return doc
+            acceptance_reason = validation.reason
+        else:
+            # Times stay on the record for the audit trail but never reject.
+            acceptance_reason = "Source time not restricted (cutoff not enforced)."
 
         passage = cr.build_passage(
-            page.full_text, query, title=meta.get("title"), description=meta.get("description")
+            page.full_text, query, title=meta.get("title"), description=meta.get("description"),
+            max_chars=self.passage_chars,
         )
         if not passage.strip():
             doc.rejection_reason = "No query-relevant passage could be extracted."
@@ -280,7 +311,7 @@ class FastControlledWebRetriever(ControlledWebRetriever):
         doc.extracted_passage = passage
         doc.passage_id = cr.make_passage_id(source_id, passage)
         doc.accepted = True
-        doc.acceptance_reason = validation.reason
+        doc.acceptance_reason = acceptance_reason
         return doc
 
     # -- ranking -----------------------------------------------------------
@@ -295,7 +326,12 @@ class FastControlledWebRetriever(ControlledWebRetriever):
 
     # -- main entry --------------------------------------------------------
     def retrieve_as_of(self, *, query, cutoff, designated_source=None, top_k=cr.DEFAULT_SEARCH_K):
-        cutoff_dt = cr._cutoff_dt(cutoff)
+        if self.enforce_cutoff:
+            cutoff_dt = cr._cutoff_dt(cutoff)
+        else:
+            # Only used to label archive fallbacks and the serper date operator.
+            cutoff_dt = datetime.now(timezone.utc)
+            cutoff = cutoff_dt.isoformat()
         terms = cr._query_terms(query)
 
         hits = cr.search_as_of(
