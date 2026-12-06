@@ -20,7 +20,7 @@ from urllib.parse import urlparse
 import requests
 
 UTC = timezone.utc
-CHANNELS = ("official", "news", "specialized")
+CHANNELS = ("news", "social", "documents")
 
 BLOCKED_DOMAINS = {
     "polymarket.com", "uma.xyz", "umaproject.org", "kalshi.com", "manifold.markets",
@@ -31,6 +31,13 @@ BLOCKED_DOMAINS = {
 # Named as resolution sources in some market rules (Elon tweet-count markets).
 # Still subject to the snapshot-before-cutoff requirement.
 ALLOWED_EXCEPTIONS = {"xtracker.polymarket.com"}
+
+# Social media domains for the social channel
+SOCIAL_DOMAINS = {
+    "xtracker": ["xtracker.polymarket.com"],    # tweet-count markets (Elon, Trump, etc.)
+    "reddit": ["reddit.com", "old.reddit.com"], # general discussion/sentiment
+    "bluesky": ["bsky.app"],                    # crypto/tech sentiment
+}
 
 # Starting list; extend as you see which sources your markets actually use.
 SPECIALIZED_DOMAINS = {
@@ -124,12 +131,18 @@ def official_domains(market: dict) -> set[str]:
 def classify_channel(url: str, market: dict) -> tuple[str, str]:
     """-> (channel, source_type). First match wins."""
     host = domain_of(url)
+    # Check social first (xtracker, reddit, bluesky)
+    if any(_matches(host, d) for ds in SOCIAL_DOMAINS.values() for d in ds):
+        return "social", "social_media"
+    # Official domains from market rules
     if any(_matches(host, d) for d in official_domains(market)):
-        return "official", "resolution_source"
+        return "documents", "resolution_source"
+    # Government domains
     if host.endswith((".gov", ".int", ".edu")) or ".gov." in host:
-        return "official", "government"
+        return "documents", "government"
+    # Specialized domains by topic
     if any(_matches(host, d) for ds in SPECIALIZED_DOMAINS.values() for d in ds):
-        return "specialized", "specialized_data"
+        return "documents", "specialized_data"
     return "news", "independent_news"
 
 
@@ -289,6 +302,63 @@ class ExaBackend:
                     text=x.get("text") or "") for x in r.json().get("results", [])]
 
 
+class SearXNGBackend:
+    """SearXNG search with date filtering. Free, self-hosted."""
+    def __init__(self, instance_url: str = "http://localhost:8888", session=None):
+        self.instance_url = instance_url.rstrip("/")
+        self.session = session or requests.Session()
+
+    def _cutoff_to_range(self, cutoff: datetime) -> str:
+        """Convert cutoff datetime to SearXNG time_range parameter."""
+        now = datetime.now(UTC)
+        diff = now - cutoff
+        if diff.days <= 1:
+            return "day"
+        elif diff.days <= 7:
+            return "week"
+        elif diff.days <= 31:
+            return "month"
+        elif diff.days <= 365:
+            return "year"
+        return "year"
+
+    def search(self, query, cutoff, n, include_domains=None):
+        # SearXNG's documented JSON API has no portable exact timestamp filter.
+        # Ask the underlying engines for pre-cutoff material where supported;
+        # ControlledRetriever still independently validates every result date.
+        search_query = f"{query} before:{cutoff.astimezone(UTC).date().isoformat()}"
+        if include_domains:
+            site_filter = " OR ".join(f"site:{domain}" for domain in include_domains)
+            search_query = f"{search_query} ({site_filter})"
+        params = {
+            "q": search_query,
+            "categories": "news,general",
+            "language": "en",
+            "format": "json",
+            "safesearch": "0",
+        }
+        r = self.session.get(f"{self.instance_url}/search", params=params, timeout=30)
+        r.raise_for_status()
+        data = r.json()
+        results = data.get("results", [])
+        hits = []
+        for x in results[:n]:
+            hits.append(Hit(
+                url=x.get("url", ""),
+                title=x.get("title", ""),
+                published_at=x.get("publishedDate"),
+                text=x.get("content", "")
+            ))
+        return hits
+
+
+class WaybackOnlyBackend:
+    """Zero-cost backend: only uses Wayback Machine, no live search."""
+    def search(self, query, cutoff, n, include_domains=None):
+        # No live search - returns empty, relying on fetch_archived_page for known URLs
+        return []
+
+
 # ------------------------------------------------------------------ evidence
 @dataclass
 class EvidenceRecord:
@@ -318,8 +388,9 @@ class EvidenceRecord:
 
 
 class ControlledRetriever:
-    def __init__(self, market: dict, cutoff: datetime, backend: SearchBackend, wayback: Wayback,
-                 evidence_dir, mode: str = "hybrid", results_per_search: int = 5, passage_chars: int = 1500):
+    def __init__(self, market: dict, cutoff: datetime, backend: SearchBackend = None, wayback: Wayback = None,
+                 evidence_dir = None, mode: str = "hybrid", results_per_search: int = 5, passage_chars: int = 1500,
+                 exa_api_key: str = None, searxng_url: str = None):
         bad = FORBIDDEN_MARKET_KEYS & set(market)
         if bad:
             raise ValueError(f"market dict contains label-like keys: {sorted(bad)}")
@@ -327,7 +398,22 @@ class ControlledRetriever:
             raise ValueError("mode must be 'hybrid' or 'archive_only'")
         self.market, self.market_id = market, str(market["market_id"])
         self.cutoff = parse_dt(cutoff)
-        self.backend, self.wayback, self.mode = backend, wayback, mode
+
+        # Initialize backend with priority: explicit backend > exa_api_key > searxng_url > WaybackOnly
+        if backend is None:
+            if exa_api_key:
+                backend = ExaBackend(exa_api_key)
+            elif searxng_url:
+                backend = SearXNGBackend(searxng_url)
+            else:
+                backend = WaybackOnlyBackend()
+        # A channel may have its own backend (for example Reddit/Bluesky for
+        # social evidence) while sharing the same cutoff and admission policy.
+        self.backends = backend if isinstance(backend, dict) else {c: backend for c in CHANNELS}
+        if any(c not in self.backends for c in CHANNELS):
+            raise ValueError(f"backend mapping must provide {CHANNELS}")
+        self.wayback = wayback or Wayback()
+        self.mode = mode
         self.n, self.passage_chars = results_per_search, passage_chars
         self.records: list[EvidenceRecord] = []
         self._seen: set[str] = set()
@@ -365,11 +451,15 @@ class ControlledRetriever:
         return ""
 
     def _include_domains(self, channel: str) -> Optional[list[str]]:
-        if channel == "official":
-            return sorted(official_domains(self.market)) or None
-        if channel == "specialized":
+        if channel == "news":
+            return None  # open web search
+        if channel == "social":
+            return sorted({d for ds in SOCIAL_DOMAINS.values() for d in ds})
+        if channel == "documents":
+            official = official_domains(self.market)
             topic = self.market.get("topic_suggested") or "other"
-            return SPECIALIZED_DOMAINS.get(topic) or sorted({d for ds in SPECIALIZED_DOMAINS.values() for d in ds})
+            specialized = set(SPECIALIZED_DOMAINS.get(topic) or [])
+            return list(official | specialized)
         return None
 
     def _admit(self, query: str, requested: Optional[str], doc: Document) -> EvidenceRecord:
@@ -395,11 +485,11 @@ class ControlledRetriever:
     # -- model-facing tools (cutoff is NOT an argument on purpose)
     def search_as_of(self, query: str, channel: str = "news") -> list[dict]:
         """Search for evidence published before the market's event time.
-        channel: 'official' (primary sources), 'news' (independent reporting) or
-        'specialized' (sports/finance/on-chain/weather data). Returns accepted passages only."""
+        channel: 'news' (independent reporting), 'social' (social media), or
+        'documents' (official/specialized sources). Returns accepted passages only."""
         if channel not in CHANNELS:
             raise ValueError(f"channel must be one of {CHANNELS}")
-        hits = self.backend.search(query, self.cutoff, self.n, self._include_domains(channel))
+        hits = self.backends[channel].search(query, self.cutoff, self.n, self._include_domains(channel))
         out = []
         for h in hits:
             if h.url in self._seen:
@@ -411,15 +501,17 @@ class ControlledRetriever:
                 out.append(rec.public_view())
         return out
 
-    def fetch_archived_page(self, url: str, focus: str = "") -> dict:
+    def fetch_archived_page(self, url: str, focus: str = "", channel: Optional[str] = None) -> dict:
         """Fetch the archived version of a page as it existed before the event time.
         focus: optional keywords to select the most relevant passage."""
         doc = Document(url=url)
         if url not in self._seen:
             self._seen.add(url)
-            rec = self._admit(focus, None, doc)
+            rec = self._admit(focus, channel, doc)
         else:
             rec = next((r for r in reversed(self.records) if r.url == url), None)
+            if rec is not None and channel is not None and rec.channel != channel:
+                return {"url": url, "error": f"source belongs to {rec.channel}, not {channel}"}
         if rec is None or not rec.accepted:
             return {"url": url, "error": "no usable archived copy from before the event time"}
         return rec.public_view()
@@ -432,7 +524,7 @@ class ControlledRetriever:
 
         def fetch_page(url: str, focus: str = "") -> dict:
             """Fetch an archived copy (from before the event time) of a specific URL."""
-            return self.fetch_archived_page(url, focus)
+            return self.fetch_archived_page(url, focus, channel)
 
         search.__name__ = f"search_{channel}"
         return [search, fetch_page]

@@ -148,10 +148,14 @@ def test_validate_document_time_cases():
 
 
 def test_classify_channel():
-    assert classify_channel("https://www.oscars.org/a", MARKET)[0] == "official"
-    assert classify_channel("https://www.bls.gov/x", MARKET) == ("official", "government")
-    assert classify_channel("https://hltv.org/x", MARKET)[0] == "specialized"
+    assert classify_channel("https://www.oscars.org/a", MARKET)[0] == "documents"
+    assert classify_channel("https://www.bls.gov/x", MARKET) == ("documents", "government")
+    assert classify_channel("https://hltv.org/x", MARKET)[0] == "documents"
     assert classify_channel("https://www.nytimes.com/x", MARKET)[0] == "news"
+    # New social channel tests
+    assert classify_channel("https://xtracker.polymarket.com/market/123", MARKET)[0] == "social"
+    assert classify_channel("https://reddit.com/r/test", MARKET)[0] == "social"
+    assert classify_channel("https://bsky.app/profile/test", MARKET)[0] == "social"
 
 
 # ---- Wayback client against a canned session
