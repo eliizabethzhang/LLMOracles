@@ -24,7 +24,7 @@ CHANNELS = ("news", "social", "documents")
 
 BLOCKED_DOMAINS = {
     "polymarket.com", "uma.xyz", "umaproject.org", "kalshi.com", "manifold.markets",
-    "metaculus.com", "predictit.org",
+    "metaculus.com", "predictit.org", "predictpedia.com"
     # archived/cached copies of unknown capture time: we do our own archive fetch
     "archive.org", "archive.ph", "archive.today", "archive.is",
 }

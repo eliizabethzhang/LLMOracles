@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import tomllib
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 
 import dspy
@@ -28,6 +28,7 @@ class SearchConfig:
     provider: str = "altra_compatible"
     searxng_url: str = ""
     serper_api_key: str = ""
+    exa_api_key: str = ""
 
 
 def _read_toml(path: Path) -> dict:
@@ -37,8 +38,21 @@ def _read_toml(path: Path) -> dict:
     return {}
 
 
+def _apply_runtime_settings(data: dict) -> None:
+    """Load optional [runtime] values, while preserving shell overrides."""
+    runtime = data.get("runtime", {})
+    if not isinstance(runtime, dict):
+        raise ValueError("[runtime] in secrets.toml must be a TOML table")
+    for name, value in runtime.items():
+        if not isinstance(value, (str, int, float, bool)):
+            raise ValueError(f"[runtime] setting {name!r} must be a scalar")
+        os.environ.setdefault(name.upper(), str(value))
+
+
 def load_lmstudio_config(path: Path = DEFAULT_SECRETS) -> LMStudioConfig:
-    section = _read_toml(path).get("lm_studio", {})
+    data = _read_toml(path)
+    _apply_runtime_settings(data)
+    section = data.get("lm_studio", {})
     return LMStudioConfig(
         base_url=os.environ.get("LM_STUDIO_BASE_URL", section.get("base_url", "http://127.0.0.1:1234/v1")).rstrip("/"),
         model=os.environ.get("LM_STUDIO_MODEL", section.get("model", "local-model")),
@@ -49,21 +63,23 @@ def load_lmstudio_config(path: Path = DEFAULT_SECRETS) -> LMStudioConfig:
 
 
 def load_search_config(path: Path = DEFAULT_SECRETS) -> SearchConfig:
-    section = _read_toml(path).get("search", {})
+    data = _read_toml(path)
+    _apply_runtime_settings(data)
+    section = data.get("search", {})
     return SearchConfig(
         provider=os.environ.get("ORACLE_SEARCH_PROVIDER", section.get("provider", "altra_compatible")),
         searxng_url=os.environ.get("SEARXNG_URL", section.get("searxng_url", "")).rstrip("/"),
         serper_api_key=os.environ.get("SERPER_API_KEY", section.get("serper_api_key", "")),
+        exa_api_key=os.environ.get("EXA_API_KEY", section.get("exa_api_key", "")),
     )
 
 
-# Registered once at startup, before any extraction worker is created.
-_stage_models: tuple[dspy.LM | None, dspy.LM | None] = (None, None)
+# The oracle uses one configured model for every stage.
+_configured_lm: dspy.LM | None = None
 
 
-def get_stage_models() -> tuple[dspy.LM | None, dspy.LM | None]:
-    """Return the optional fast LM and default reasoning LM, in that order."""
-    return _stage_models
+def get_configured_lm() -> dspy.LM | None:
+    return _configured_lm
 
 
 def env_flag(name: str, default: bool) -> bool:
@@ -87,30 +103,10 @@ def _make_lm(cfg: LMStudioConfig) -> dspy.LM:
 
 
 def configure_dspy_lmstudio(path: Path = DEFAULT_SECRETS) -> tuple[dspy.LM, LMStudioConfig]:
-    """Configure global resolver LM and register optional fast stage LM.
-
-    Preserves the original return contract for scripts and optimize_resolver.
-    Without LM_STUDIO_FAST_MODEL the oracle remains single-model.
-    """
-    global _stage_models
-    base = load_lmstudio_config(path)
-    reasoning_cfg = replace(
-        base,
-        model=os.getenv("LM_STUDIO_REASONING_MODEL") or base.model,
-        max_tokens=int(os.getenv("LM_STUDIO_REASONING_MAX_TOKENS", str(base.max_tokens))),
-    )
-    reasoning_lm = _make_lm(reasoning_cfg)
-    fast_id = os.getenv("LM_STUDIO_FAST_MODEL", "").strip()
-    fast_lm = None
-    if fast_id:
-        fast_cfg = replace(
-            base, model=fast_id,
-            base_url=os.getenv("LM_STUDIO_FAST_BASE_URL", base.base_url).rstrip("/"),
-            max_tokens=int(os.getenv("LM_STUDIO_FAST_MAX_TOKENS", "1536")),
-            temperature=float(os.getenv("LM_STUDIO_FAST_TEMPERATURE", "0.0")),
-        )
-        fast_lm = _make_lm(fast_cfg)
-    dspy.configure(lm=reasoning_lm, adapter=dspy.JSONAdapter(), track_usage=True)
-    _stage_models = (fast_lm, reasoning_lm)
-    print(f"[models] resolver={reasoning_cfg.model}; fast={fast_id or '(single-model mode)'}", flush=True)
-    return reasoning_lm, reasoning_cfg
+    """Configure the one LM Studio model used by every oracle stage."""
+    global _configured_lm
+    config = load_lmstudio_config(path)
+    _configured_lm = _make_lm(config)
+    dspy.configure(lm=_configured_lm, adapter=dspy.JSONAdapter(), track_usage=True)
+    print(f"[model] all stages={config.model}", flush=True)
+    return _configured_lm, config

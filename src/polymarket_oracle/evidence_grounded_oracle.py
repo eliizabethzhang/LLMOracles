@@ -57,13 +57,13 @@ from hashlib import sha256
 from urllib.parse import urlparse
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass
-from typing import Any, Literal, Optional, Protocol
+from typing import Any, Literal, Protocol
 
 import dspy
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from polymarket_oracle.rule_parser import RuleParser, ResolutionSpecification
-from polymarket_oracle.config import get_stage_models, env_flag
+from polymarket_oracle.config import get_configured_lm, env_flag
 from polymarket_oracle.stage_cache import StageCache, module_fingerprint, digest
 
 from dateutil import parser as dtparser
@@ -98,6 +98,21 @@ def _event_date_matches(event_date, specification, tolerance_days: int = 1):
         return None
     return abs((day - target).days) <= tolerance_days
 
+
+def _event_temporal_matches(event_date, specification):
+    """Check an extracted event date against a point date or rule window."""
+    day = _to_date(event_date)
+    if day is None:
+        return None
+
+    start = _to_date(specification.start_time)
+    deadline = _to_date(specification.deadline)
+    if start is not None and deadline is not None:
+        if deadline < start:
+            start, deadline = deadline, start
+        return start <= day <= deadline
+    return _event_date_matches(event_date, specification)
+
 def _date_patterns(day) -> list[re.Pattern]:
     forms = {
         f"{day.strftime('%B')} {day.day}", f"{day.day} {day.strftime('%B')}",
@@ -114,6 +129,58 @@ def _date_patterns(day) -> list[re.Pattern]:
 def _mentions_date(text: str, patterns: list[re.Pattern]) -> bool:
     low = text.lower()
     return any(pat.search(low) for pat in patterns)
+
+
+_NUMBER_TOKEN = re.compile(r"(?<![a-z])[-+]?\d+(?:,\d{3})*(?:\.\d+)?%?(?![a-z])", re.I)
+
+
+def _number_tokens(text: str) -> set[str]:
+    return {m.group(0).replace(",", "").casefold() for m in _NUMBER_TOKEN.finditer(text or "")}
+
+
+def _claim_numbers_grounded(claim: str | None, passage_text: str) -> bool:
+    """A factual claim may not introduce numeric values absent from its passage."""
+    return _number_tokens(claim or "") <= _number_tokens(passage_text or "")
+
+
+def _mentions_exact_year_date(text: str, day) -> bool:
+    if day is None:
+        return True
+    forms = (
+        day.isoformat(), f"{day:%B} {day.day}, {day.year}",
+        f"{day:%b} {day.day}, {day.year}",
+        f"{day.day} {day:%B} {day.year}", f"{day.day} {day:%b} {day.year}",
+    )
+    low = (text or "").casefold()
+    return any(re.search(rf"(?<!\w){re.escape(form.casefold())}(?!\w)", low) for form in forms)
+
+
+_EVENT_PAIR = re.compile(r"(.{2,80}?)\s*(?:vs?\.?|versus|at|[-–—])\s*(.{2,80}?)(?:\s+(?:on|in|during)\s+|$)", re.I)
+
+
+def _event_participant_terms(specification) -> list[list[str]]:
+    match = _EVENT_PAIR.search(specification.event or "")
+    if not match:
+        return []
+    stop = {"the", "match", "game", "final", "result", "winner", "on", "in", "at", "for", "team", "men", "women", "mens", "womens", "singles", "doubles", "fc", "cf", "club"}
+    parts = []
+    for side in match.groups():
+        words = [w.casefold() for w in re.findall(r"[A-Za-z][A-Za-z.'’-]*", side)]
+        words = [w for w in words if len(w) > 2 and w not in stop]
+        words = [w.strip(".'’") for w in words]
+        if words:
+            parts.append(words)
+    return parts if len(parts) == 2 else []
+
+
+def _market_event_day(market):
+    """Get a calendar day from structured market metadata, if available."""
+    slug = str(market.get("event_slug") or "")
+    match = re.search(r"(?<!\d)(20\d{2}-\d{2}-\d{2})(?!\d)", slug)
+    day = _to_date(match.group(1)) if match else None
+    if day:
+        return day
+    return _to_date(str(market.get("scheduled_end_at") or "")[:10])
 
 
 # ---------------------------------------------------------------------
@@ -142,6 +209,108 @@ def _spec_target_date(specification):
             if day:
                 return day
     return None
+
+
+def _apply_market_metadata(specification, market) -> None:
+    """Apply structured source metadata and anchor yearless dates.
+
+    Recurring markets often say "February 10-16" without a year. The parser
+    is instructed not to guess, but local models sometimes emit a stale year
+    anyway. The market's scheduled_end_at provides a deterministic year anchor
+    when the parsed boundary is within 31 days of that scheduled date. A
+    full, coherent date in the market text wins; a short year inferred by the
+    model may be corrected from the event slug/schedule. A structured
+    resolution_source is canonical over free-form parser output.
+    """
+    raw = f"{market.get('question', '')}\n{market.get('rules', '')}"
+    # Structured market metadata is authoritative. A parser may return a
+    # broad textual source such as "the company or its CEO"; retaining that
+    # string would prevent the retriever from recognizing the canonical
+    # official domain supplied by the dataset.
+    market_source = market.get("resolution_source")
+    if market_source:
+        specification.designated_source = str(market_source)
+
+    # Discard malformed machine-looking timestamps (e.g. T90:00:00); they
+    # cannot safely be passed to retrieval or treated as temporal constraints.
+    for field in ("start_time", "deadline"):
+        value = getattr(specification, field, None)
+        if value and re.match(r"^\d{4}-\d{2}-\d{2}T", value):
+            try:
+                dtparser.isoparse(value)
+            except (ValueError, OverflowError, TypeError):
+                setattr(specification, field, None)
+
+    scheduled = _market_event_day(market)
+    if scheduled is None:
+        return
+
+    # Event slugs/schedules repair stale years emitted by the parser (for
+    # example 1926 when the rules say "20 Feb '26"). Only anchor when the
+    # market text has the same month/day, or has no date at all.
+    target = _spec_target_date(specification)
+    raw_day_match = re.search(
+        r"\b(?:([A-Za-z]+)\s+(\d{1,2})|(\d{1,2})\s+([A-Za-z]+))\b", raw
+    )
+    month_day_in_market = False
+    if raw_day_match:
+        month_name = raw_day_match.group(1) or raw_day_match.group(4)
+        day_num = int(raw_day_match.group(2) or raw_day_match.group(3))
+        try:
+            month_num = dtparser.parse(month_name).month
+            month_day_in_market = (month_num, day_num) == (scheduled.month, scheduled.day)
+        except (ValueError, OverflowError):
+            pass
+    if target and target != scheduled and not month_day_in_market:
+        # Keep an explicit, coherent market date over a generic scheduled end.
+        return
+
+    for field in ("start_time", "deadline"):
+        value = getattr(specification, field, None)
+        parsed = _to_date(value)
+        if parsed is None:
+            continue
+        try:
+            anchored_date = parsed.replace(year=scheduled.year)
+        except ValueError:
+            continue
+        if abs((anchored_date - scheduled).days) > 31:
+            continue
+        # Retain the time and timezone representation while replacing only
+        # the model-guessed year. Date-only values stay date-only.
+        corrected = re.sub(r"^\d{4}", str(scheduled.year), value)
+        setattr(specification, field, corrected)
+
+    if specification.task_type in ("event_result", "numerical_threshold") and target is None:
+        specification.start_time = scheduled.isoformat()
+        if specification.task_type == "event_result":
+            specification.deadline = scheduled.isoformat()
+    elif target and specification.task_type in ("event_result", "numerical_threshold"):
+        if specification.start_time is None:
+            specification.start_time = target.isoformat()
+        if specification.task_type == "event_result" and specification.deadline is None:
+            specification.deadline = target.isoformat()
+    elif (
+        target and month_day_in_market and target != scheduled
+        and (
+            not re.findall(r"\b20\d{2}\b", raw)
+            or str(scheduled.year) in re.findall(r"\b20\d{2}\b", raw)
+        )
+        and specification.task_type in ("event_result", "numerical_threshold")
+    ):
+        # Correct a model-guessed year when the raw market date is yearless
+        # or uses a short year that produced an invalid century.
+        for field in ("start_time", "deadline"):
+            value = getattr(specification, field, None)
+            if value and _to_date(value) == target:
+                setattr(specification, field, re.sub(r"^\d{4}", str(scheduled.year), value))
+        if _spec_target_date(specification) != scheduled:
+            specification.start_time = scheduled.isoformat()
+            if specification.task_type == "event_result":
+                specification.deadline = scheduled.isoformat()
+            for field in ("event", "resolution_condition"):
+                value = getattr(specification, field, "") or ""
+                setattr(specification, field, re.sub(r"\b\d{4}-\d{2}-\d{2}\b", scheduled.isoformat(), value))
 
 
 # Lines that are page furniture, not evidence. They cost tokens and distract
@@ -233,6 +402,12 @@ def _as_bool(value) -> bool:
     return bool(value)
 
 
+def _choice_or(value, choices: tuple[str, ...], fallback: str) -> str:
+    """Use a safe label when a local model leaves a categorical field blank."""
+    normalized = str(value or "").strip().lower()
+    return normalized if normalized in choices else fallback
+
+
 # =====================================================================
 # RETRIEVAL TYPES
 # =====================================================================
@@ -260,6 +435,7 @@ class RetrievedPassage:
     published_at: str | None = None
     retrieved_at: str | None = None
     source_type: str | None = None
+    archive_url: str | None = None
 
 
 class ControlledRetriever(Protocol):
@@ -301,6 +477,11 @@ class GenerateEvidenceQueries(dspy.Signature):
 
     If the rules designate a source, prioritize queries likely to retrieve
     evidence from that source.
+
+    Query the real-world event and the concrete fact needed to apply the
+    condition. Preserve names, dates, numeric thresholds, and announcement
+    wording. Do not search prediction-market option prices, odds, or market
+    pages unless the task itself is a numerical price threshold.
 
     Generate complementary queries rather than several paraphrases of the
     same query.
@@ -387,6 +568,7 @@ class ExtractedEvidence(BaseModel):
     evidence_quality: EvidenceQuality
     passage_ids: list[str] = Field(default_factory=list)
     event_date: str | None = None
+    grounding_errors: list[str] = Field(default_factory=list)
 
     @field_validator("factual_claim")
     @classmethod
@@ -439,6 +621,8 @@ class ExtractEvidence(dspy.Signature):
     relevant=true when the passage states a concrete fact (a result, score,
     number, date, announcement) about the SAME event instance (participants,
     date, competition/level, season) that bears on the resolution condition.
+    Fill every requested output field with its declared JSON type. Do not
+    echo the inputs or put the output fields inside one quoted string.
     A final score for the right event IS relevant even if the passage does not
     restate the rules' fine print (for example "within 90 minutes"). Treat
     name variants and abbreviations of the same team, person or organization
@@ -463,6 +647,7 @@ class ExtractEvidence(dspy.Signature):
     temporal_relevance="violated". If it states no date,
     temporal_relevance="unclear". event_date: the date of the described
     event, copied from the text or title, else null; never infer it.
+
     """
 
     specification_json: str = dspy.InputField(
@@ -472,7 +657,28 @@ class ExtractEvidence(dspy.Signature):
     published_at: str | None = dspy.InputField()
     passage_text: str = dspy.InputField()
 
-    evidence: LLMEvidence = dspy.OutputField()
+    # Keep outputs flat. Some local chat models serialize a nested Pydantic
+    # output as a quoted string instead of the required JSON object, which
+    # makes the adapter fail before evidence validation can run.
+    relevant: bool = dspy.OutputField(desc="Whether this passage is relevant.")
+    factual_claim: str = dspy.OutputField(
+        desc="A concise factual claim from the passage, or an empty string."
+    )
+    stance: str = dspy.OutputField(
+        desc="supports, contradicts, or neutral."
+    )
+    outcome_relevance: list[str] = dspy.OutputField(
+        desc="Exact implied outcome labels, or an empty list."
+    )
+    temporal_relevance: str = dspy.OutputField(
+        desc="satisfied, violated, not_applicable, or unclear."
+    )
+    evidence_quality: str = dspy.OutputField(
+        desc="high, medium, or low."
+    )
+    event_date: str = dspy.OutputField(
+        desc="Event date copied from the passage as ISO YYYY-MM-DD, or empty string."
+    )
 
 
 class RelevanceGate(dspy.Signature):
@@ -562,9 +768,33 @@ class EvidenceExtractor(dspy.Module):
             passage_text=text,
         )
 
-        llm_evidence = prediction.evidence
-        if not isinstance(llm_evidence, LLMEvidence):
-            llm_evidence = LLMEvidence.model_validate(llm_evidence)
+        raw_outcomes = prediction.outcome_relevance
+        if isinstance(raw_outcomes, str):
+            raw_outcomes = [raw_outcomes] if raw_outcomes.strip() else []
+        if not isinstance(raw_outcomes, list):
+            raw_outcomes = []
+
+        llm_evidence = LLMEvidence.model_validate({
+            "relevant": _as_bool(prediction.relevant),
+            "factual_claim": prediction.factual_claim or None,
+            "stance": _choice_or(
+                prediction.stance,
+                ("supports", "contradicts", "neutral"),
+                "neutral",
+            ),
+            "outcome_relevance": raw_outcomes,
+            "temporal_relevance": _choice_or(
+                prediction.temporal_relevance,
+                ("satisfied", "violated", "not_applicable", "unclear"),
+                "unclear",
+            ),
+            "evidence_quality": _choice_or(
+                prediction.evidence_quality,
+                ("high", "medium", "low"),
+                "low",
+            ),
+            "event_date": prediction.event_date or None,
+        })
 
         # passage_ids is set by code, never by the model.
         evidence = ExtractedEvidence(
@@ -583,13 +813,37 @@ class EvidenceExtractor(dspy.Module):
                 f"Evidence extractor invented outcomes: {invalid_outcomes}"
             )
 
-        if evidence.relevant and specification.task_type == "event_result":
+        if evidence.relevant:
+            source_text = f"{passage.title or ''}\n{text}"
+            if evidence.factual_claim and not _claim_numbers_grounded(
+                evidence.factual_claim, source_text
+            ):
+                evidence.grounding_errors.append("claim contains a number absent from the passage")
+            target = _spec_target_date(specification)
+            if target and specification.task_type in ("event_result", "numerical_threshold"):
+                # A model-reported event date is not enough: the source itself
+                # must state the full target date to establish the fixture.
+                if not _mentions_exact_year_date(source_text, target):
+                    evidence.grounding_errors.append("passage does not state the exact target event date")
+            captured = _to_date(passage.retrieved_at)
+            published = _to_date(passage.published_at)
+            if target and captured and captured < target:
+                evidence.grounding_errors.append("archive snapshot predates the target event")
+            elif target and captured is None and published and published < target:
+                evidence.grounding_errors.append("source publication predates the target event")
+            if evidence.grounding_errors:
+                evidence.relevant = False
+                evidence.stance = "neutral"
+                evidence.outcome_relevance = []
+
             # Code-verified date: small models often leave event_date null even
             # when the title states it. If the passage itself mentions the
             # target date, fill it in. A model-reported date that DISAGREES
             # is left alone and caught by _event_date_matches below.
             target = _spec_target_date(specification)
             if (
+                specification.task_type == "event_result"
+                and
                 target is not None
                 and not evidence.event_date
                 and evidence.temporal_relevance != "violated"
@@ -601,7 +855,7 @@ class EvidenceExtractor(dspy.Module):
                 if evidence.temporal_relevance in ("unclear", "not_applicable"):
                     evidence.temporal_relevance = "satisfied"
 
-            match = _event_date_matches(evidence.event_date, specification)
+            match = _event_temporal_matches(evidence.event_date, specification)
             if match is False:
                 evidence.temporal_relevance = "violated"
             elif match is None and evidence.temporal_relevance == "satisfied":
@@ -633,16 +887,6 @@ class RationaleClaim(BaseModel):
         if not cleaned:
             raise ValueError("claim must not be empty")
         return cleaned
-
-    @field_validator("passage_ids")
-    @classmethod
-    def require_citations(cls, value: list[str]) -> list[str]:
-        if not value:
-            raise ValueError(
-                "every rationale claim must cite at least one passage"
-            )
-        return value
-
 
 class ResolutionDecision(BaseModel):
     """Evidence-grounded market resolution before citation verification."""
@@ -768,6 +1012,7 @@ class CitationVerifier:
         specification: ResolutionSpecification,
         stored_passages: list[RetrievedPassage],
         decision: ResolutionDecision,
+        evidence_items: list[dict[str, Any]] | None = None,
     ) -> tuple[ResolutionDecision, dict[str, Any]]:
 
         passage_by_id = {
@@ -781,6 +1026,10 @@ class CitationVerifier:
         }
 
         errors: list[str] = []
+        evidence_by_passage = {
+            item.get("passage_id"): item for item in (evidence_items or [])
+            if item.get("passage_id")
+        }
         cited_passage_ids: set[str] = set()
 
         # -------------------------------------------------------------
@@ -801,6 +1050,22 @@ class CitationVerifier:
                     )
                 else:
                     cited_passage_ids.add(passage_id)
+                    passage = passage_by_id[passage_id]
+                    blob = f"{passage.title or ''}\n{passage.text}"
+                    if not _claim_numbers_grounded(claim.claim, blob):
+                        errors.append(f"rationale claim {index} contains a number absent from passage {passage_id}")
+                    target = _spec_target_date(specification)
+                    if specification.task_type == "event_result" and target and not _mentions_exact_year_date(blob, target):
+                        errors.append(f"passage {passage_id} does not state the exact target event date")
+                    for participant_terms in _event_participant_terms(specification):
+                        if not any(re.search(rf"\b{re.escape(term)}\b", blob, re.I) for term in participant_terms):
+                            errors.append(f"passage {passage_id} does not name event participant {participant_terms!r}")
+                    item = evidence_by_passage.get(passage_id)
+                    if evidence_items is not None and (not item or not item.get("relevant") or item.get("grounding_errors")):
+                        errors.append(f"passage {passage_id} has no grounded relevant extraction")
+                    captured = _to_date(passage.retrieved_at)
+                    if target and captured and captured < target:
+                        errors.append(f"passage {passage_id} was archived before the target event")
 
         # -------------------------------------------------------------
         # Verify source IDs exist.
@@ -900,7 +1165,9 @@ class CitationVerifier:
                 "Citation/evidence verification failed: "
                 + "; ".join(errors)
             ),
-            rationale_claims=decision.rationale_claims,
+            # Do not return unverified claims as if the audit had approved
+            # them. The citation_audit retains the specific failure reasons.
+            rationale_claims=[],
         )
 
         return forced_abstention, audit
@@ -932,15 +1199,192 @@ def _is_usable_evidence(
     item: dict[str, Any],
     specification: ResolutionSpecification,
 ) -> bool:
+    if not item.get("relevant", True) or item.get("grounding_errors"):
+        return False
     temporal = item["temporal_relevance"]
 
     if temporal == "violated":
         return False
 
-    if temporal == "unclear" and specification.task_type == "event_result":
-        return False
+    has_date_constraint = bool(
+        specification.start_time
+        or specification.deadline
+        or specification.task_type == "event_result"
+        or specification.task_type == "temporal_event"
+    )
+    if has_date_constraint:
+        date_match = _event_temporal_matches(item.get("event_date"), specification)
+        if date_match is False:
+            return False
+        # Event results and explicit date windows require a dated event fact;
+        # an LLM's "satisfied" label alone cannot establish the date.
+        if date_match is None and (
+            specification.task_type in ("event_result", "temporal_event")
+            or (specification.start_time and specification.deadline)
+        ):
+            return False
 
     return True
+
+
+def _no_by_default_is_applicable(specification: ResolutionSpecification) -> bool:
+    """Limit the no-evidence default to binary occurrence questions."""
+    labels = {outcome.strip().casefold() for outcome in specification.outcomes}
+    return (
+        specification.task_type in ("temporal_event", "count_or_statement")
+        and labels == {"yes", "no"}
+    )
+
+
+def _default_no_record(
+    *,
+    market_id: str,
+    specification: ResolutionSpecification,
+    queries: list[str],
+    stored_passages: list[RetrievedPassage],
+    evidence_items: list[dict[str, Any]],
+    queries_executed: list[str],
+) -> dict[str, Any]:
+    """Resolve an occurrence market No when no usable evidence supports Yes."""
+    no_outcome = next(
+        outcome for outcome in specification.outcomes
+        if outcome.strip().casefold() == "no"
+    )
+    return {
+        "market_id": market_id,
+        "specification": specification.model_dump(),
+        "queries": queries,
+        "queries_executed": queries_executed,
+        "stored_passages": [asdict(passage) for passage in stored_passages],
+        "evidence": evidence_items,
+        "rationale_claims": [],
+        "citation_audit": {
+            "verified": True,
+            "errors": [],
+            "cited_passage_ids": [],
+            "cited_source_ids": [],
+            "basis": "No factual claim was made; this is the configured no-evidence default.",
+        },
+        "resolution_basis": "no_usable_evidence_supports_yes",
+        "resolution": {
+            "outcome": no_outcome,
+            "confidence": 0.5,
+            "evidence_sufficient": True,
+            "supporting_source_ids": [],
+            "contradicting_source_ids": [],
+            "temporal_conditions_satisfied": False,
+            "abstain_reason": None,
+        },
+    }
+
+
+def _supports_outcome(evidence_items: list[dict[str, Any]], outcome: str) -> bool:
+    return any(
+        item.get("stance") == "supports"
+        and outcome in item.get("outcome_relevance", [])
+        for item in evidence_items
+    )
+
+
+_MARKET_PRICE_QUERY = re.compile(
+    r"\b(?:yes|no)\s+option\b.{0,100}\bpric(?:e|ed|ing)\b|"
+    r"\boptions?\s+priced\s+relative\b|\bmarket\s+odds\b|"
+    r"\boutcome\s+prices?\b",
+    re.I,
+)
+
+
+def _transform_search_query(query: str, specification, question: str = "") -> str:
+    """Turn model prose into a compact real-world evidence search.
+
+    Queries about prediction-market option prices are not evidence for the
+    underlying event, except when the actual resolution task is a numeric
+    price threshold. Quoted market titles are unwrapped so search engines see
+    the event itself rather than a market-page lookup.
+    """
+    query = re.sub(r"\s+", " ", (query or "")).strip()
+    if not query:
+        return ""
+
+    replacements = {
+        "question": question,
+        "event": specification.event,
+        "resolution_condition": specification.resolution_condition,
+        "start_time": specification.start_time or "",
+        "deadline": specification.deadline or "",
+        "threshold": str(specification.threshold or ""),
+        "outcomes": " ".join(specification.outcomes),
+    }
+    for key, value in replacements.items():
+        query = re.sub(
+            rf"\[##\s*{re.escape(key)}\s*##\]", str(value), query, flags=re.I
+        )
+    if re.search(r"\[##.*?##\]", query):
+        return ""
+
+    if (
+        specification.task_type != "numerical_threshold"
+        and _MARKET_PRICE_QUERY.search(query)
+    ):
+        return ""
+
+    # Queries like `... in the 'Will Team A beat Team B?' market` often
+    # bury the event name in market-site boilerplate. Keep the quoted title.
+    market_wrapper = re.search(
+        r"(?P<prefix>.*?)\b(?:in|for)\s+the\s+['\"](?P<title>.{8,180}?)['\"]\s+market\b",
+        query,
+        flags=re.I,
+    )
+    if market_wrapper:
+        prefix = market_wrapper.group("prefix").strip()
+        title = market_wrapper.group("title").strip()
+
+        def comparable(value: str) -> str:
+            value = re.sub(r"^(?:will|would|does|did|is|are|was|were|has|have)\s+", "", value, flags=re.I)
+            return re.sub(r"[^a-z0-9]+", " ", value.casefold()).strip()
+
+        prefix_key, title_key = comparable(prefix), comparable(title)
+        replacement = (
+            title
+            if prefix_key and (prefix_key in title_key or title_key in prefix_key)
+            else " ".join(part for part in (prefix, title) if part)
+        )
+        query = query[:market_wrapper.start()] + replacement + query[market_wrapper.end():]
+    query = re.sub(r"\b(?:on Polymarket|prediction market)\b", " ", query, flags=re.I)
+    query = query.strip(" \t\r\n?!.,;:")
+    query = re.sub(r"^(?:will|would|does|did|is|are|was|were|has|have)\s+", "", query, flags=re.I)
+    return re.sub(r"\s+", " ", query).strip()
+
+
+def _merge_query_plan(deterministic: list[str], generated: list[str], specification, question: str = "") -> list[str]:
+    """Prioritize grounded queries, then add distinct model suggestions."""
+    merged: list[str] = []
+    seen: set[str] = set()
+    for query in [*deterministic, *generated]:
+        cleaned = _transform_search_query(query, specification, question)
+        if not cleaned:
+            if query.strip():
+                reason = (
+                    "prediction-market pricing is not the resolution fact"
+                    if (
+                        specification.task_type != "numerical_threshold"
+                        and _MARKET_PRICE_QUERY.search(query)
+                    )
+                    else "query became empty during cleanup"
+                )
+                print(
+                    f"[query-plan] dropped ({reason}): {query[:180]}",
+                    flush=True,
+                )
+            continue
+        key = cleaned.casefold()
+        if key not in seen:
+            seen.add(key)
+            merged.append(cleaned)
+        if len(merged) >= 6:
+            break
+    return merged
+
 
 def deterministic_queries(market, specification):
     """Conservative, metadata-led queries; never use closure time or labels."""
@@ -965,6 +1409,17 @@ def deterministic_queries(market, specification):
             day = ''
     if not day:
         day = ' '.join(dict.fromkeys(dates)) if len(set(dates)) <= 2 else ''
+    if not day:
+        start = _to_date(specification.start_time)
+        deadline = _to_date(specification.deadline)
+        if start and deadline and start != deadline:
+            day = (
+                f"{start.strftime('%B %d, %Y')} through "
+                f"{deadline.strftime('%B %d, %Y')}"
+            )
+        elif start or deadline:
+            point = start or deadline
+            day = point.strftime('%B %d, %Y')
     event = question
     if sports:
         suffix = 'final score result' if specification.task_type == 'event_result' else 'official results statistics'
@@ -974,12 +1429,17 @@ def deterministic_queries(market, specification):
         suffix = 'official report result'
     # The original question is safer than hallucinated required_evidence.
     q = ' '.join(x for x in (event, day, suffix) if x)
+    parsed_event_query = ' '.join(
+        x for x in (specification.event, day, suffix) if x
+    )
     source = market.get('resolution_source') or specification.designated_source or ''
     match = re.search(r'https?://[^\s,;]+', str(source))
     host = urlparse(match.group()).hostname if match else None
     queries = [q]
+    if parsed_event_query.casefold() != q.casefold():
+        queries.append(parsed_event_query)
     if host and not any(x in host.lower() for x in ('polymarket', 'kalshi', 'uma.xyz')):
-        queries.append(f'site:{host} {event} {day}'.strip())
+        queries.append(f'site:{host} {specification.event} {day}'.strip())
     return list(dict.fromkeys(queries))
 
 
@@ -1053,6 +1513,49 @@ def direct_score_decision(market, spec, evidence, passages):
         rationale_claims=[RationaleClaim(claim=p.title, passage_ids=[p.passage_id]) for _,p,_ in matches])
 
 
+def direct_temperature_range_decision(spec, evidence, passages):
+    """Apply an explicit temperature range to a passage-grounded observation."""
+    if spec.task_type != "numerical_threshold" or len(spec.outcomes) != 2:
+        return None
+    yes = next((o for o in spec.outcomes if o.strip().casefold() == "yes"), None)
+    no = next((o for o in spec.outcomes if o.strip().casefold() == "no"), None)
+    if yes is None or no is None:
+        return None
+    threshold = str(spec.threshold or spec.resolution_condition or "")
+    bounds = re.search(r"(-?\d+(?:\.\d+)?)\s*(?:-|–|to)\s*(-?\d+(?:\.\d+)?)\s*°?\s*([FC])", threshold, re.I)
+    if not bounds:
+        bounds = re.search(r"between\s+(-?\d+(?:\.\d+)?)\s*(?:-|and|to)\s*(-?\d+(?:\.\d+)?)\s*°?\s*([FC])", threshold, re.I)
+    if not bounds:
+        return None
+    low, high = sorted((float(bounds.group(1)), float(bounds.group(2))))
+    unit = bounds.group(3).upper()
+    by_id = {p.passage_id: p for p in passages}
+    candidates = []
+    for item in evidence:
+        if not item.get("relevant") or item.get("grounding_errors") or item.get("stance") == "neutral":
+            continue
+        passage = by_id.get(item.get("passage_id"))
+        claim = item.get("factual_claim") or ""
+        if (passage is None or passage.source_type not in TRUSTED_SOURCE_TYPES
+            or not _claim_numbers_grounded(claim, f"{passage.title or ''} {passage.text}")):
+            continue
+        reading = re.search(rf"(-?\d+(?:\.\d+)?)\s*°?\s*{unit}\b", claim, re.I)
+        if not reading:
+            continue
+        value = float(reading.group(1))
+        candidates.append((yes if low <= value <= high else no, passage, claim))
+    if not candidates or len({x[0] for x in candidates}) != 1:
+        return None
+    outcome = candidates[0][0]
+    selected = [(passage, claim) for label, passage, claim in candidates if label == outcome]
+    return ResolutionDecision(
+        outcome=outcome, confidence=0.95, evidence_sufficient=True,
+        supporting_source_ids=sorted({p.source_id for p, _ in selected}),
+        temporal_conditions_satisfied=True,
+        rationale_claims=[RationaleClaim(claim=claim, passage_ids=[p.passage_id]) for p, claim in selected],
+    )
+
+
 class EvidenceGroundedOracle:
     """Complete single-node evidence-grounded oracle."""
 
@@ -1069,23 +1572,20 @@ class EvidenceGroundedOracle:
         drain_in_flight: bool = True,
         relevance_gate: bool = True,
         debug_gate: bool = True,
-        min_term_coverage: float = 0.4,
+        min_term_coverage: float = 0.25,
         require_cutoff: bool = True,
-        fast_lm: dspy.LM | None = None,
-        reasoning_lm: dspy.LM | None = None,
     ) -> None:
-        registered_fast, registered_reasoning = get_stage_models()
-        fast_lm = fast_lm if fast_lm is not None else registered_fast
-        reasoning_lm = reasoning_lm if reasoning_lm is not None else registered_reasoning
-        parser_route = os.getenv("ORACLE_PARSER_ROUTE", "fast").lower()
-        if parser_route not in {"fast", "reasoning"}:
-            raise ValueError("ORACLE_PARSER_ROUTE must be fast or reasoning")
+        model = get_configured_lm()
         relevance_gate = env_flag("ORACLE_RELEVANCE_GATE", relevance_gate)
         extract_workers = int(os.getenv("ORACLE_EXTRACT_WORKERS", str(extract_workers)))
         if extract_workers < 1:
             raise ValueError("ORACLE_EXTRACT_WORKERS must be positive")
         self.require_cutoff = require_cutoff
-        self.min_term_coverage = min_term_coverage
+        self.min_term_coverage = float(
+            os.getenv("ORACLE_MIN_TERM_COVERAGE", str(min_term_coverage))
+        )
+        if not 0.0 <= self.min_term_coverage <= 1.0:
+            raise ValueError("ORACLE_MIN_TERM_COVERAGE must be between 0 and 1")
         self.drain_in_flight = drain_in_flight
         self.debug_early_stop = debug_early_stop
         self.early_stop = early_stop
@@ -1093,34 +1593,33 @@ class EvidenceGroundedOracle:
         self.extract_workers = extract_workers
         self.max_extract = max_extract
         self.rule_parser = RuleParser()
-        query_cot = env_flag("ORACLE_QUERY_COT", fast_lm is None)
+        query_cot = env_flag("ORACLE_QUERY_COT", True)
         self.query_generator = QueryGenerator(use_cot=query_cot)
         self.retriever = retriever
         self.evidence_extractor = EvidenceExtractor(
             use_gate=relevance_gate, verbose=debug_gate
         )
         self.resolver = Resolver()
-        # Bind predictors once, not through global configuration inside threads.
-        # Keep single-model behavior unchanged when no fast LM is supplied.
-        if fast_lm is not None:
-            self.query_generator.set_lm(fast_lm)
-            self.evidence_extractor.set_lm(fast_lm)  # both gate and extract
-            if parser_route == "fast":
-                self.rule_parser.set_lm(fast_lm)
-        if reasoning_lm is not None:
-            self.resolver.set_lm(reasoning_lm)
-            if fast_lm is None or parser_route == "reasoning":
-                self.rule_parser.set_lm(reasoning_lm)
-        print(f"[routing] parser={parser_route if fast_lm is not None else 'reasoning'}; "
-              f"generate/extract={'fast' if fast_lm is not None else 'reasoning'}; "
-              f"query_cot={query_cot}; gate={relevance_gate}; workers={extract_workers}", flush=True)
+        if model is not None:
+            for module in (
+                self.rule_parser,
+                self.query_generator,
+                self.evidence_extractor,
+                self.resolver,
+            ):
+                module.set_lm(model)
+        print(
+            f"[model] all stages use one model; query_cot={query_cot}; "
+            f"gate={relevance_gate}; workers={extract_workers}",
+            flush=True,
+        )
         self.adaptive_resolution = env_flag("ORACLE_ADAPTIVE_RESOLUTION", False)
         self.deterministic_query_mode = env_flag("ORACLE_DETERMINISTIC_QUERIES", False)
         self.fast_resolver = None
-        if self.adaptive_resolution and fast_lm is not None:
+        if self.adaptive_resolution and model is not None:
             self.fast_resolver = Resolver()
             self.fast_resolver.resolve = dspy.Predict(ResolveMarket)
-            self.fast_resolver.set_lm(fast_lm)
+            self.fast_resolver.set_lm(model)
         self.stage_cache = None
         if env_flag("ORACLE_STAGE_CACHE", False):
             # Invalidate automatically on changes to source or schemas; manually bump
@@ -1255,7 +1754,9 @@ class EvidenceGroundedOracle:
         }
 
         def score(p: RetrievedPassage) -> int:
-            text = p.text.lower()
+            # Search results often state the relevant names in the headline
+            # and omit them from the extracted body excerpt.
+            text = f"{p.title or ''} {p.text}".lower()
             return sum(1 for t in terms if t in text)
 
         target = _spec_target_date(specification)
@@ -1285,16 +1786,49 @@ class EvidenceGroundedOracle:
             return hits / max(len(coverage_terms), 1)
 
         min_cov = getattr(self, "min_term_coverage", 0.4)
-        candidates = [
-            p for p in best.values()
-            if score(p) > 0 and coverage(p) >= min_cov
-        ]
+        candidates: list[RetrievedPassage] = []
+        discarded_no_overlap = 0
+        discarded_low_coverage = 0
+        for passage in best.values():
+            if score(passage) <= 0:
+                discarded_no_overlap += 1
+            elif coverage(passage) < min_cov:
+                discarded_low_coverage += 1
+            else:
+                candidates.append(passage)
 
         channel_bonus = {
             "official_primary": 3,
             "specialized": 2,
             "independent_reporting": 1,
         }
+        if not candidates and best:
+            # Avoid discarding every result solely because exact words differ
+            # (aliases, abbreviations, transliteration). The existing high-
+            # recall LLM relevance gate still screens this small fallback batch.
+            fallback_count = min(3, self.max_extract, len(best))
+            candidates = sorted(
+                best.values(),
+                key=lambda p: (
+                    score(p)
+                    + channel_bonus.get(p.source_type or "", 0)
+                    + (4 if dated(p) else 0)
+                    + (
+                        3
+                        if _looks_like_result(
+                            p.title, _clean_passage_text(p.text), specification
+                        )
+                        else 0
+                    )
+                ),
+                reverse=True,
+            )[:fallback_count]
+            print(
+                f"[select] no sources met lexical threshold; sending top "
+                f"{len(candidates)} to the relevance gate",
+                flush=True,
+            )
+
         ranked = sorted(
             candidates,
             key=lambda p: (
@@ -1315,12 +1849,20 @@ class EvidenceGroundedOracle:
             f"{sum(dated(p) for p in ranked)} mention {target.isoformat()}"
             if target else "no date in specification"
         )
+        selected = ranked[: self.max_extract]
+        discarded_by_cap = max(0, len(ranked) - len(selected))
+        duplicate_source_passages = max(0, len(passages) - len(best))
         print(
-            f"[select] {len(ranked)}/{len(passages)} sources kept "
-            f"(one passage per source; term coverage >= {min_cov:.0%}; {date_note})",
+            f"[select] candidates={len(passages)} unique_sources={len(best)} "
+            f"eligible={len(ranked)} selected={len(selected)}; "
+            f"dropped: no_term_overlap={discarded_no_overlap}, "
+            f"low_event_coverage={discarded_low_coverage}, "
+            f"duplicate_source_passages={duplicate_source_passages}, "
+            f"extract_cap={discarded_by_cap}; "
+            f"coverage_threshold={min_cov:.0%}; {date_note}",
             flush=True,
         )
-        return ranked[: self.max_extract]
+        return selected
 
     def _extract_one(
         self,
@@ -1343,6 +1885,30 @@ class EvidenceGroundedOracle:
             )
             return None
 
+        # Recheck cached results too: extraction-stage caches may contain
+        # evidence produced before these deterministic grounding rules.
+        ev = result.evidence
+        source_text = f"{passage.title or ''}\n{_clean_passage_text(passage.text)}"
+        checks = []
+        if ev.factual_claim and not _claim_numbers_grounded(ev.factual_claim, source_text):
+            checks.append("claim contains a number absent from the passage")
+        target = _spec_target_date(specification)
+        if target and specification.task_type in ("event_result", "numerical_threshold") and not _mentions_exact_year_date(source_text, target):
+            checks.append("passage does not state the exact target event date")
+        captured = _to_date(passage.retrieved_at)
+        published = _to_date(passage.published_at)
+        if target and captured and captured < target:
+            checks.append("archive snapshot predates the target event")
+        elif target and captured is None and published and published < target:
+            checks.append("source publication predates the target event")
+        for check in checks:
+            if check not in ev.grounding_errors:
+                ev.grounding_errors.append(check)
+        if ev.grounding_errors:
+            ev.relevant = False
+            ev.stance = "neutral"
+            ev.outcome_relevance = []
+
         elapsed = time.monotonic() - started
         prompt = completion = 0
         try:
@@ -1364,7 +1930,8 @@ class EvidenceGroundedOracle:
                 f"[evidence] {passage.passage_id[:12]} relevant={ev.relevant} "
                 f"stance={ev.stance} outcomes={ev.outcome_relevance} "
                 f"quality={ev.evidence_quality} temporal={ev.temporal_relevance} "
-                f"event_date={ev.event_date!r} claim={ev.factual_claim!r}",
+                f"event_date={ev.event_date!r} "
+                f"claim={ev.factual_claim!r}",
                 flush=True,
             )
         return result
@@ -1413,7 +1980,7 @@ class EvidenceGroundedOracle:
                 for future in done:
                     in_flight.pop(future)
                     extracted = future.result()
-                    if extracted is None or not extracted.evidence.relevant:
+                    if extracted is None:
                         continue
                     evidence_items.append({
                         "source_id": extracted.source_id,
@@ -1451,7 +2018,7 @@ class EvidenceGroundedOracle:
 
         items: list[dict[str, Any]] = []
         for extracted in results:
-            if extracted is None or not extracted.evidence.relevant:
+            if extracted is None:
                 continue
             items.append({
                 "source_id": extracted.source_id,
@@ -1495,6 +2062,38 @@ class EvidenceGroundedOracle:
             },
         }
 
+    def _record_without_usable_evidence(
+        self,
+        *,
+        market_id: str,
+        specification: ResolutionSpecification,
+        queries: list[str],
+        queries_executed: list[str],
+        stored_passages: list[RetrievedPassage],
+        evidence_items: list[dict[str, Any]],
+        reason: str,
+    ) -> dict[str, Any]:
+        if _no_by_default_is_applicable(specification):
+            return _default_no_record(
+                market_id=market_id,
+                specification=specification,
+                queries=queries,
+                queries_executed=queries_executed,
+                stored_passages=stored_passages,
+                evidence_items=evidence_items,
+            )
+
+        record = self._abstention_record(
+            market_id=market_id,
+            specification=specification,
+            queries=queries,
+            stored_passages=stored_passages,
+            evidence_items=evidence_items,
+            reason=reason,
+        )
+        record["queries_executed"] = queries_executed
+        return record
+
     def run(self, market: dict[str, Any]) -> dict[str, Any]:
 
         market_id = str(market["market_id"])
@@ -1528,6 +2127,8 @@ class EvidenceGroundedOracle:
                 specification
             )
 
+        _apply_market_metadata(specification, market)
+
         # =============================================================
         # 2. QUERY GENERATOR
         # =============================================================
@@ -1538,9 +2139,20 @@ class EvidenceGroundedOracle:
                 {"question":market["question"],"specification":specification},
                 lambda r: list(r.queries), lambda r: dspy.Prediction(queries=r))
             _log_stage(market_id, "query generator", stage_started, prediction)
-            return list(prediction.queries)
+            return _merge_query_plan(
+                deterministic_queries(market, specification),
+                list(prediction.queries),
+                specification,
+                market["question"],
+            )
 
-        queries = deterministic_queries(market, specification) if self.deterministic_query_mode else generated_queries()
+        if self.deterministic_query_mode:
+            queries = _merge_query_plan(
+                deterministic_queries(market, specification), [], specification,
+                market["question"],
+            )
+        else:
+            queries = generated_queries()
         fallback_pending = self.deterministic_query_mode
         if fallback_pending:
             print(f"[{market_id}] deterministic initial queries: {queries}", flush=True)
@@ -1675,55 +2287,22 @@ class EvidenceGroundedOracle:
                     explain=True, host_by_passage=host_by_passage,
                 )
 
-        # No evidence -> immediate abstention.
+        # No retrieved passages: apply the configured occurrence-market default.
         if not stored_passages:
-
-            final_resolution = {
-                "outcome": "ABSTAIN",
-                "confidence": 0.0,
-                "evidence_sufficient": False,
-                "supporting_source_ids": [],
-                "contradicting_source_ids": [],
-                "temporal_conditions_satisfied": False,
-                "abstain_reason": (
-                    "Controlled retrieval returned no usable passages."
-                ),
-            }
-
-            return {
-                "market_id": market_id,
-                "specification": specification.model_dump(),
-                "queries": queries,
-                "stored_passages": [],
-                "evidence": [],
-                "rationale_claims": [],
-                "citation_audit": {
-                    "verified": True,
-                    "errors": [],
-                    "cited_passage_ids": [],
-                    "cited_source_ids": [],
-                },
-                "resolution": final_resolution,
-            }
+            return self._record_without_usable_evidence(
+                market_id=market_id,
+                specification=specification,
+                queries=queries,
+                queries_executed=queries_executed,
+                stored_passages=[],
+                evidence_items=[],
+                reason="Controlled retrieval returned no usable passages.",
+            )
 
         # =============================================================
         # 4. EVIDENCE EXTRACTION
         # =============================================================
         # (Extraction already ran per query inside the retrieval loop.)
-
-        # Retrieved text existed, but nothing in it was rule-relevant.
-        if not evidence_items:
-            return self._abstention_record(
-                market_id=market_id,
-                specification=specification,
-                queries=queries,
-                stored_passages=stored_passages,
-                evidence_items=[],
-                reason=(
-                    "Retrieved passages did not establish the evidence "
-                    "required by the resolution specification."
-                ),
-            )
 
         # =============================================================
         # 4b. TEMPORAL / EVENT-IDENTITY FILTER
@@ -1738,18 +2317,37 @@ class EvidenceGroundedOracle:
             if _is_usable_evidence(item, specification)
         ]
 
+        if _no_by_default_is_applicable(specification):
+            yes_outcome = next(
+                outcome for outcome in specification.outcomes
+                if outcome.strip().casefold() == "yes"
+            )
+            if not _supports_outcome(usable_evidence, yes_outcome):
+                return _default_no_record(
+                    market_id=market_id,
+                    specification=specification,
+                    queries=queries,
+                    stored_passages=stored_passages,
+                    evidence_items=evidence_items,
+                    queries_executed=queries_executed,
+                )
+
         if not usable_evidence:
-            return self._abstention_record(
+            reason = (
+                "Retrieved passages did not establish the evidence required "
+                "by the resolution specification."
+                if not evidence_items
+                else "Relevant passages could not be tied to the market's "
+                "event date (date mismatch or unverifiable)."
+            )
+            return self._record_without_usable_evidence(
                 market_id=market_id,
                 specification=specification,
                 queries=queries,
+                queries_executed=queries_executed,
                 stored_passages=stored_passages,
                 evidence_items=evidence_items,
-                reason=(
-                    "Relevant passages were found, but none could be tied "
-                    "to the specific event date in the market "
-                    "(date mismatch or unverifiable)."
-                ),
+                reason=reason,
             )
 
 
@@ -1772,6 +2370,12 @@ class EvidenceGroundedOracle:
             decision = direct_score_decision(market, specification, usable_evidence, stored_passages)
             if decision is not None:
                 route = "deterministic"
+            if decision is None:
+                decision = direct_temperature_range_decision(
+                    specification, usable_evidence, stored_passages
+                )
+                if decision is not None:
+                    route = "deterministic"
             # Fast path requires independent host agreement, decisive evidence,
             # no unresolved exceptions, and no usable contradictory evidence.
             agreeing = self._find_decisive(usable_evidence, specification, source_type_by_passage)
@@ -1780,7 +2384,7 @@ class EvidenceGroundedOracle:
                 and not specification.exceptions and all(i.get("stance") != "contradicts" for i in usable_evidence)):
                 try:
                     candidate = resolve_with(self.fast_resolver,"fast resolver", usable_evidence)
-                    checked, audit = self.citation_verifier.verify(specification=specification, stored_passages=stored_passages, decision=candidate)
+                    checked, audit = self.citation_verifier.verify(specification=specification, stored_passages=stored_passages, decision=candidate, evidence_items=usable_evidence)
                     expected = agreeing[0]["outcome_relevance"][0]
                     permitted = {i["passage_id"] for i in agreeing}
                     cited = set(audit["cited_passage_ids"])
@@ -1804,8 +2408,12 @@ class EvidenceGroundedOracle:
                 specification=specification,
                 stored_passages=stored_passages,
                 decision=decision,
+                evidence_items=usable_evidence,
             )
         )
+        if verified_decision.outcome != "ABSTAIN" and route != "deterministic":
+            # The resolver's raw 1.0 scores are not calibrated probabilities.
+            verified_decision.confidence = min(verified_decision.confidence, 0.80)
 
         final_resolution = {
             field: getattr(verified_decision, field)
@@ -1883,17 +2491,6 @@ class YourControlledRetriever:
         )
 
 
-# =====================================================================
-# EXAMPLE
-# =====================================================================
-
-if __name__ == "__main__":
-
-    print(
-        "Evidence-grounded oracle loaded successfully.\n"
-        "Next: connect YourControlledRetriever.retrieve() to your "
-        "existing controlled retrieval implementation."
-    )
 
 # =====================================================================
 # EXAMPLE

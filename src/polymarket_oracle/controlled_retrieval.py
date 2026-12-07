@@ -71,6 +71,7 @@ import random
 import re
 import sqlite3
 import time
+from collections import Counter
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -187,6 +188,7 @@ class SearchHit:
     publisher: str | None
     source_type: SourceType
     search_rank: int
+    published_at: str | None = None
 
 
 @dataclass
@@ -283,6 +285,12 @@ SPECIALIZED_DOMAINS = {
     "hltv.org",
     "gol.gg",
 
+    # National statistical agencies and central banks
+    "insee.fr",
+    "scb.se",
+    "destatis.de",
+    "bok.or.kr",
+
     # Finance / crypto / market data
     "sec.gov",
     "fred.stlouisfed.org",
@@ -340,6 +348,87 @@ def _registered_match(host: str, domains: Iterable[str]) -> bool:
     )
 
 
+# Selected government suffixes adapted from the ICANN section of the Mozilla
+# Public Suffix List (MPL-2.0): https://publicsuffix.org/list/public_suffix_list.dat
+# This Source Code Form is subject to the terms of the Mozilla Public License,
+# v. 2.0. If a copy of the MPL was not distributed with this file, see
+# https://mozilla.org/MPL/2.0/.
+_FROM_PSL = """
+gc.ca go.ci go.cr go.id go.jp go.ke go.kr go.th go.tj go.tz go.ug gob.ar
+gob.bo gob.cl gob.cu gob.do gob.ec gob.es gob.gt gob.hn gob.mx gob.ni
+gob.pa gob.pe gob.pk gob.sv gob.ve gouv.ci gouv.fr gouv.ht gouv.km
+gouv.ml gouv.sn gov gov.ac gov.ae gov.af gov.al gov.ao gov.ar gov.as
+gov.au gov.az gov.ba gov.bb gov.bd gov.bf gov.bh gov.bm gov.bn gov.br
+gov.bs gov.bt gov.bw gov.by gov.bz gov.cd gov.cl gov.cm gov.cn gov.co
+gov.cx gov.cy gov.cz gov.dm gov.do gov.dz gov.ec gov.ee gov.eg gov.et
+gov.fj gov.gd gov.ge gov.gh gov.gi gov.gn gov.gr gov.gu gov.gy gov.hk
+gov.ie gov.il gov.in gov.io gov.iq gov.ir gov.it gov.jo gov.kg gov.kh
+gov.ki gov.km gov.kn gov.kp gov.kw gov.kz gov.la gov.lb gov.lc gov.lk
+gov.lr gov.ls gov.lt gov.lv gov.ly gov.ma gov.me gov.mg gov.mk gov.ml
+gov.mn gov.mo gov.mr gov.ms gov.mu gov.mv gov.mw gov.my gov.mz gov.na
+gov.ng gov.nr gov.om gov.ph gov.pk gov.pl gov.pn gov.pr gov.ps gov.pt
+gov.pw gov.py gov.qa gov.rs gov.rw gov.sa gov.sb gov.sc gov.sd gov.sg
+gov.sh gov.sl gov.so gov.ss gov.sx gov.sy gov.tj gov.tl gov.tm gov.tn
+gov.to gov.tr gov.tt gov.tw gov.ua gov.ug gov.uk gov.vc gov.ve gov.vn
+gov.ws gov.ye gov.za gov.zm gov.zw govt.nz gub.uy gv.ao gv.at mil mil.ac
+mil.ae mil.al mil.ar mil.az mil.ba mil.bd mil.bo mil.br mil.by mil.cl
+mil.cn mil.co mil.cy mil.do mil.ec mil.eg mil.fj mil.gh mil.gt mil.hn
+mil.id mil.in mil.io mil.iq mil.jo mil.kg mil.km mil.kr mil.kz mil.lv
+mil.mg mil.mv mil.my mil.mz mil.ng mil.ni mil.no mil.nz mil.pe mil.ph
+mil.pl mil.py mil.qa mil.rw mil.sh mil.st mil.sy mil.tj mil.tm mil.to
+mil.tr mil.tt mil.tw mil.tz mil.ug mil.uy mil.vc mil.ve mil.ye mil.za
+mil.zm mil.zw ממשל.ישראל צהל.ישראל ทหาร.ไทย รัฐบาล.ไทย 政府.hk 政府.香港
+""".split()
+
+# Additional government suffixes and domains not covered by the curated PSL
+# subset. These entries are manually maintained and should be reviewed.
+_MANUAL_SUFFIXES = """
+fed.us fgov.be gouv.bj gouv.cg gouv.dj gouv.ga gouv.mc gouv.ne gouv.td
+gouv.tg gov.am gov.bi gov.ck gov.cv gov.er gov.fk gov.fm gov.gm gov.hr
+gov.jm gov.md gov.mm gov.mt gov.np gov.pg gov.ro gov.ru gov.scot gov.si
+gov.sk gov.sm gov.sr gov.sz gov.uz gov.vu gov.wales
+""".split()
+
+_MANUAL_GOVERNMENT_DOMAINS = """
+admin.ch bund.de canada.ca europa.eu government.bg government.se
+kormany.hu llyw.cymru nic.in overheid.nl public.lu regeringen.dk
+regeringen.se regjeringen.no rijksoverheid.nl valtioneuvosto.fi
+""".split()
+
+_US_STATES = """
+al ak az ar ca co ct de dc fl ga hi id il in ia ks ky la me md ma mi mn ms
+mo mt ne nv nh nj nm ny nc nd oh ok or pa ri sc sd tn tx ut vt va wa wv wi wy
+""".split()
+
+
+def _normalize_hostname(host: str) -> str:
+    """Normalize a hostname, including internationalized domain names."""
+    try:
+        return host.rstrip(".").encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return ""
+
+
+_GOVERNMENT_SUFFIXES = frozenset(
+    _normalize_hostname(suffix)
+    for suffix in (
+        _FROM_PSL
+        + _MANUAL_SUFFIXES
+        + _MANUAL_GOVERNMENT_DOMAINS
+        + [f"state.{code}.us" for code in _US_STATES]
+    )
+)
+
+
+def _is_government_host(host: str) -> bool:
+    """Return True for a host equal to or beneath a curated government suffix."""
+    labels = _normalize_hostname(host).split(".")
+    return any(
+        ".".join(labels[index:]) in _GOVERNMENT_SUFFIXES
+        for index in range(len(labels))
+    )
+
+
 def is_blocked_url(url: str) -> bool:
     host = _hostname(url)
     if _registered_match(host, ALLOWED_DOMAINS):
@@ -358,11 +447,9 @@ def classify_source(
     """
     Deterministic channel classification.
 
-    Priority:
-    1. designated source / caller-provided official domain
-    2. specialized-domain registry
-    3. independent-news registry
-    4. unknown
+    Curated government suffixes are official primary sources. Non-government
+    specialist institutions are classified through the explicit registry.
+    Explicit market-designated domains take precedence over these suffixes.
 
     The caller can supply official_domains for a market, e.g.
         ["strategy.com", "michael.com"]
@@ -383,6 +470,9 @@ def classify_source(
             official.add(token.lower())
 
     if _registered_match(host, official):
+        return "official_primary"
+
+    if _is_government_host(host):
         return "official_primary"
 
     if _registered_match(host, SPECIALIZED_DOMAINS):
@@ -407,6 +497,7 @@ def search_as_of(
     official_domains: Iterable[str] | None = None,
     provider: str = "altra_compatible",
     searxng_url: str | None = None,
+    exa_api_key: str | None = None,
 ) -> list[SearchHit]:
     """
     Deterministic search constrained to documents indexed before cutoff.
@@ -416,8 +507,9 @@ def search_as_of(
     remains available as an explicit legacy provider.
 
     The `before:` operator is only appended for Serper (Google-backed). Other
-    backends treat it as a literal keyword, which can hurt ranking. The cutoff
-    is still enforced downstream by archive-capture and metadata validation.
+    backends treat it as a literal keyword, which can hurt ranking. Exa also
+    receives its endPublishedDate filter, but all results still pass the
+    independent Wayback capture and metadata checks below.
 
     This search step is only candidate generation. A candidate is NOT
     accepted merely because it appeared in search. Every hit must still pass
@@ -444,6 +536,45 @@ def search_as_of(
         ]
     elif provider == "altra_compatible":
         raw_results = _altra_compatible_search(controlled_query, k=k, searxng_url=searxng_url)
+    elif provider == "exa":
+        api_key = exa_api_key or os.getenv("EXA_API_KEY")
+        if not api_key:
+            raise RuntimeError("EXA_API_KEY is required for provider='exa'")
+        body = {
+            "query": query,
+            "numResults": int(k),
+            "endPublishedDate": cutoff_dt.strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+            "excludeDomains": sorted(BLOCKED_DOMAINS),
+        }
+        include_domains: set[str] = set()
+        if designated_source:
+            designated_host = _hostname(designated_source)
+            if designated_host:
+                include_domains.add(designated_host)
+            include_domains.update(
+                token.lower()
+                for token in re.findall(
+                    r"[a-z0-9.-]+\.[a-z]{2,}", designated_source.lower()
+                )
+            )
+        if include_domains:
+            body["includeDomains"] = sorted(include_domains)
+            body.pop("excludeDomains", None)
+        response = requests.post(
+            "https://api.exa.ai/search",
+            headers={"x-api-key": api_key, "Content-Type": "application/json"},
+            json=body,
+            timeout=60,
+        )
+        response.raise_for_status()
+        raw_results = [
+            {
+                "url": item.get("url"),
+                "title": item.get("title", ""),
+                "published_at": item.get("publishedDate"),
+            }
+            for item in response.json().get("results", [])
+        ]
     else:
         raise ValueError(f"Unknown search provider: {provider}")
 
@@ -469,6 +600,7 @@ def search_as_of(
                     official_domains=official_domains,
                 ),
                 search_rank=rank,
+                published_at=item.get("published_at"),
             )
         )
 
@@ -1169,6 +1301,7 @@ class ControlledWebRetriever:
         require_known_channel: bool = False,
         search_provider: str = "altra_compatible",
         searxng_url: str | None = None,
+        exa_api_key: str | None = None,
         allow_live_fallback: bool = False,
     ) -> None:
         self.audit_store = RetrievalAuditStore(audit_db)
@@ -1176,6 +1309,7 @@ class ControlledWebRetriever:
         self.require_known_channel = require_known_channel
         self.search_provider = search_provider
         self.searxng_url = searxng_url
+        self.exa_api_key = exa_api_key
         self.allow_live_fallback = allow_live_fallback
 
     def retrieve(
@@ -1217,6 +1351,7 @@ class ControlledWebRetriever:
                 published_at: str | None = None
                 retrieved_at: str | None = None
                 source_type: str | None = None
+                archive_url: str | None = None
 
         return [
             RetrievedPassage(
@@ -1224,10 +1359,13 @@ class ControlledWebRetriever:
                 passage_id=doc.passage_id,
                 text=doc.extracted_passage or "",
                 title=doc.title,
-                url=doc.archive_url or doc.url,
+                # Keep publisher identity separate from the archived copy:
+                # classifiers and multi-host checks must use the real host.
+                url=doc.url,
                 published_at=doc.publication_time,
                 retrieved_at=doc.archive_capture_time,
                 source_type=doc.source_type,
+                archive_url=doc.archive_url,
             )
             for doc in docs
             if doc.accepted and doc.passage_id
@@ -1302,25 +1440,36 @@ class ControlledWebRetriever:
             official_domains=self.official_domains,
             provider=self.search_provider,
             searxng_url=self.searxng_url,
+            exa_api_key=self.exa_api_key,
         )
 
         print(f"[Log]: {len(hits)} sources found")
 
         accepted: list[RetrievedDocument] = []
         seen_urls: set[str] = set()
+        rejection_counts: Counter[str] = Counter()
+        duplicate_urls = 0
+        examined = 0
+
+        def reject_candidate(hit, query, source_id, reason, **fields):
+            document = self._rejected(hit, query, source_id, reason, **fields)
+            rejection_counts[reason] += 1
+            return document
 
         for hit in hits:
             if len(accepted) >= top_k:
                 break
+            examined += 1
 
             if hit.url in seen_urls:
+                duplicate_urls += 1
                 continue
             seen_urls.add(hit.url)
 
             source_id = make_source_id(hit.url)
 
             if is_blocked_url(hit.url):
-                self._rejected(
+                reject_candidate(
                     hit, query, source_id,
                     "Domain blocked by evidence policy.",
                 )
@@ -1328,7 +1477,7 @@ class ControlledWebRetriever:
 
             # Optional strict mode: only allow the three defined channels.
             if self.require_known_channel and hit.source_type == "unknown":
-                self._rejected(
+                reject_candidate(
                     hit, query, source_id,
                     "Source does not map to an allowed evidence channel.",
                 )
@@ -1343,7 +1492,7 @@ class ControlledWebRetriever:
                 )
             except Exception as exc:
                 if not self.allow_live_fallback:
-                    self._rejected(
+                    reject_candidate(
                         hit, query, source_id,
                         f"Archive fetch failed: {exc}",
                     )
@@ -1353,7 +1502,7 @@ class ControlledWebRetriever:
 
             if html is None:
                 if not self.allow_live_fallback:
-                    self._rejected(
+                    reject_candidate(
                         hit, query, source_id,
                         "No archived HTML snapshot exists at or before cutoff.",
                     )
@@ -1362,7 +1511,7 @@ class ControlledWebRetriever:
                 try:
                     html = fetch_live_page(hit.url)
                 except Exception as exc:
-                    self._rejected(
+                    reject_candidate(
                         hit, query, source_id,
                         f"Live fetch failed: {exc}",
                     )
@@ -1372,7 +1521,7 @@ class ControlledWebRetriever:
             full_text = extract_full_text(html)
 
             shared = dict(
-                publication_time=metadata["publication_time"],
+                publication_time=metadata["publication_time"] or hit.published_at,
                 modification_time=metadata["modification_time"],
                 archive_capture_time=capture_time,
                 title=metadata["title"] or hit.title,
@@ -1382,7 +1531,7 @@ class ControlledWebRetriever:
 
             # JS-rendered pages may have no body text but a useful description.
             if not full_text.strip() and not metadata["description"]:
-                self._rejected(
+                reject_candidate(
                     hit, query, source_id,
                     "Page contains no usable text.",
                     **shared,
@@ -1420,6 +1569,7 @@ class ControlledWebRetriever:
             if not validation.accepted:
                 doc.rejection_reason = validation.reason
                 self.audit_store.save(doc)
+                rejection_counts[validation.reason] += 1
                 continue
 
             passage = build_passage(
@@ -1434,6 +1584,7 @@ class ControlledWebRetriever:
                     "No query-relevant passage could be extracted."
                 )
                 self.audit_store.save(doc)
+                rejection_counts[doc.rejection_reason] += 1
                 continue
 
             doc.extracted_passage = passage
@@ -1446,6 +1597,17 @@ class ControlledWebRetriever:
 
             self.audit_store.save(doc)
             accepted.append(doc)
+
+        rejected_count = sum(rejection_counts.values())
+        unexamined = max(0, len(hits) - examined)
+        print(
+            f"[retrieval] examined={examined}/{len(hits)} accepted={len(accepted)} "
+            f"rejected={rejected_count} duplicate_urls={duplicate_urls} "
+            f"not_examined={unexamined}",
+            flush=True,
+        )
+        for reason, count in rejection_counts.most_common(6):
+            print(f"[retrieval] discarded {count}: {reason[:180]}", flush=True)
 
         return accepted
 

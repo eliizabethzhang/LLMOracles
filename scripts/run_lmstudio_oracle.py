@@ -13,6 +13,7 @@ from polymarket_oracle.config import (
     DEFAULT_SECRETS,
     PROJECT_ROOT,
     configure_dspy_lmstudio,
+    env_flag,
     load_search_config,
 )
 
@@ -60,6 +61,13 @@ def main() -> None:
     args.errors.parent.mkdir(parents=True, exist_ok=True)
 
     search_config = load_search_config(args.secrets)
+    allow_live_fallback = env_flag("ORACLE_ALLOW_LIVE_FALLBACK", False)
+    print(
+        f"[search] provider={search_config.provider}; "
+        "archived-page cutoff verification enabled; "
+        f"live-page fallback={allow_live_fallback}",
+        flush=True,
+    )
 
     if search_config.serper_api_key:
         os.environ["SERPER_API_KEY"] = search_config.serper_api_key
@@ -81,6 +89,8 @@ def main() -> None:
         audit_db=str(args.audit_db),
         search_provider=search_config.provider,
         searxng_url=search_config.searxng_url or None,
+        exa_api_key=search_config.exa_api_key or None,
+        allow_live_fallback=allow_live_fallback,
     )
 
     oracle = EvidenceGroundedOracle(
